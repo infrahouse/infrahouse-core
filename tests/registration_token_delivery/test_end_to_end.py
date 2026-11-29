@@ -16,7 +16,6 @@ from infrahouse_core.aws.ec2_instance import EC2Instance
 from infrahouse_core.registration_token_delivery import (
     IHAlreadyRegistered,
     RegistrationTokenSender,
-    ensure_pending_wait,
 )
 from tests.identity import ACCOUNT_ID, REGION
 from tests.registration_token_delivery.conftest import NEEDS_SHELL
@@ -78,9 +77,9 @@ def test_delivery_and_registration(instance, ssm, ec2_instance, certificates, ca
 
     # The registration Lambda.
     sender = RegistrationTokenSender(ec2_instance, ACCOUNT_ID, REGION, certificates=certificates)
-    public_key = sender.request_key(send_timeout=30)
-    ensure_pending_wait("Pending:Wait")
-    sender.deliver(public_key, TOKEN)
+    sender.request_key(send_timeout=30)
+    sender.ensure_pending_wait("Pending:Wait")
+    sender.deliver(TOKEN)
 
     # Puppet, through ih-github runner register.
     registered_with = []

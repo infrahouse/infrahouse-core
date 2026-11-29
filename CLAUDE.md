@@ -53,8 +53,9 @@ The library is organized into two main areas under `src/infrahouse_core/`:
 - `__init__.py` - AWS session management, SSO login, role assumption, credential handling
 - `asg.py` / `asg_instance.py` - AutoScaling Group and instance lifecycle management
 - `ec2_instance.py` - EC2 instance wrapper with SSM command execution support
-- `instance_identity.py` - Verifies an EC2 instance identity document's RSA-2048 PKCS#7 signature against AWS's
-  certificate for the region (`instance_identity_certificates.pem`, package data; a region not in it fails closed)
+- `instance_identity.py` - `InstanceIdentity(document, signature).verify(...)` verifies an EC2 instance identity
+  document's RSA-2048 PKCS#7 signature against AWS's certificate for the region, from `InstanceIdentityCertificates`
+  (`instance_identity_certificates.pem`, package data; a region not in it, or an expired certificate, fails closed)
 - `dynamodb.py` - DynamoDB table wrapper with distributed lock support
 - `route53/zone.py` - Route53 zone and DNS record management
 - `config.py` - AWS config file parsing
@@ -65,9 +66,11 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   App JWT with a `JWTSigner`, either `KMSSigner` (`kms:Sign`, the key stays in KMS) or `PEMSecretSigner` (PEM in
   Secrets Manager). `get_tmp_token()` is the PEM-signed source behind the original signature
 - `registration_token_delivery/` - Runner registration token delivery over SSM (SEC-46 slice 3). `protocol.py`
-  holds the paths, the exit codes and the two shell commands the sender runs on the instance; `sender.py` is the
-  registration Lambda's half (verify the identity document and the key, encrypt with RSA-OAEP); `receiver.py` is the
-  instance's half (ramfs check, lock, decrypt, delete the key and ciphertext, marker)
+  holds the paths and the exit codes, and `DeliveryProtocol` builds the two shell commands the sender runs on the
+  instance; `sender.py`'s `RegistrationTokenSender` is the registration Lambda's half (verify the identity document
+  and the key, check the lifecycle state, encrypt with RSA-OAEP to the verified key only); `receiver.py`'s
+  `RegistrationTokenReceiver` is the instance's half (ramfs check via `MountTable`, lock, decrypt, delete the key and
+  ciphertext, marker)
 - `logging.py` - Logging setup with stdout/stderr splitting by log level
 - `timeout.py` - Timeout context manager
 - `fs.py` - Filesystem utilities

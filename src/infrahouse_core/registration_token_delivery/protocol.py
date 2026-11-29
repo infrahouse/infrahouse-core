@@ -5,10 +5,11 @@ Both commands are ``AWS-RunShellScript`` scripts, which the SSM agent runs as ro
 because the first one runs as soon as the SSM agent is online, which can be before cloud-init has installed any
 InfraHouse package on the instance. They need only bash, coreutils, util-linux, OpenSSL and curl.
 
-Both commands, and :class:`~infrahouse_core.registration_token_delivery.receiver.RegistrationTokenReceiver`, take the
-lock :data:`LOCK_FILE` and refuse to go on when :data:`DELIVERY_DIR` isn't a ramfs or has the marker
-:data:`MARKER_FILE`. So after the receiver has registered and left the marker, a late or repeated delivery can't
-leave a key and a ciphertext on the instance.
+:class:`DeliveryProtocol` builds the two commands. Both commands, and
+:class:`~infrahouse_core.registration_token_delivery.receiver.RegistrationTokenReceiver`, take the lock
+:data:`LOCK_FILE` and refuse to go on when :data:`DELIVERY_DIR` isn't a ramfs or has the marker :data:`MARKER_FILE`.
+So after the receiver has registered and left the marker, a late or repeated delivery can't leave a key and a
+ciphertext on the instance.
 """
 
 import re
@@ -107,107 +108,111 @@ mv -f "$${ciphertext}.tmp" "$${ciphertext}"
 """)
 
 
-def oaep_padding() -> padding.OAEP:
+class DeliveryProtocol:
     """
-    The padding both sides use: RSA-OAEP with SHA-256, MGF1 with SHA-256, and no label.
+    The two commands the sender runs on the instance, for one delivery directory, lock file and IMDS.
 
-    :return: The padding.
-    :rtype: cryptography.hazmat.primitives.asymmetric.padding.OAEP
-    """
-    return padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
-
-
-def key_request_command(delivery_dir: str = DELIVERY_DIR, lock_file: str = LOCK_FILE, imds_url: str = IMDS_URL) -> str:
-    """
-    The first command: make the instance's key and print it with the signed instance identity document.
-
-    Under the lock it mounts a ramfs at ``delivery_dir`` unless one is mounted there, and refuses to go on if
-    ``delivery_dir`` isn't a ramfs (exit :data:`EXIT_UNSAFE_STORAGE`) or has the marker (exit
-    :data:`EXIT_REGISTERED`). It makes :data:`KEY_FILE` (RSA, :data:`INSTANCE_KEY_BITS` bits, mode 0600) unless it
-    exists, and prints three lines, each ``<name>=<base64>``: ``key``, the DER of the public key; ``document``, the
-    identity document; ``rsa2048``, the DER of its PKCS#7 signature. The last two come from IMDSv2.
-
-    :param delivery_dir: The delivery directory. Only tests change it.
-    :type delivery_dir: str
-    :param lock_file: The lock file. Only tests change it.
-    :type lock_file: str
-    :param imds_url: The instance metadata service's base URL. Only tests change it.
-    :type imds_url: str
-    :return: The command's script.
-    :rtype: str
-    """
-    return _KEY_REQUEST.substitute(
-        _template_values(delivery_dir, lock_file),
-        key_bits=INSTANCE_KEY_BITS,
-        imds=shlex.quote(imds_url),
-    )
-
-
-def ciphertext_delivery_command(ciphertext: bytes, delivery_dir: str = DELIVERY_DIR, lock_file: str = LOCK_FILE) -> str:
-    """
-    The second command: write the encrypted token to :data:`CIPHERTEXT_FILE`.
-
-    Under the lock it refuses to go on if ``delivery_dir`` isn't a ramfs (exit :data:`EXIT_UNSAFE_STORAGE`), has the
-    marker (exit :data:`EXIT_REGISTERED`) or has no key (exit :data:`EXIT_NO_KEY`). It writes a temporary file and
-    renames it, so the receiver never reads half a ciphertext.
-
-    The script holds the ciphertext, base64-encoded, and nothing else secret: only the instance's private key
-    decrypts it.
-
-    :param ciphertext: The token, encrypted to the instance's key.
-    :type ciphertext: bytes
-    :param delivery_dir: The delivery directory. Only tests change it.
-    :type delivery_dir: str
-    :param lock_file: The lock file. Only tests change it.
-    :type lock_file: str
-    :return: The command's script.
-    :rtype: str
-    :raise ValueError: when the ciphertext is empty.
-    """
-    if not ciphertext:
-        raise ValueError("The ciphertext is empty.")
-    ciphertext_b64 = b64encode(ciphertext).decode("ascii")
-    # Only base64 goes into the script, and base64 needs no quoting. Checked anyway: the script runs as root.
-    if not _BASE64.match(ciphertext_b64):
-        raise ValueError("The encoded ciphertext isn't plain base64.")
-    return _CIPHERTEXT_DELIVERY.substitute(
-        _template_values(delivery_dir, lock_file),
-        ciphertext_b64=ciphertext_b64,
-        exit_no_key=EXIT_NO_KEY,
-    )
-
-
-def is_base64(value: str) -> bool:
-    """
-    Tell whether a string is plain, unwrapped base64.
-
-    :param value: The string.
-    :type value: str
-    :return: True when it has only the base64 alphabet and padding.
-    :rtype: bool
-    """
-    return bool(_BASE64.match(value))
-
-
-def _template_values(delivery_dir: str, lock_file: str) -> dict:
-    """
-    The values both command templates share.
+    The defaults are the instance's: :data:`DELIVERY_DIR`, :data:`LOCK_FILE` and :data:`IMDS_URL`. Only tests change
+    them.
 
     :param delivery_dir: The delivery directory.
     :type delivery_dir: str
     :param lock_file: The lock file.
     :type lock_file: str
-    :return: Template values, with the paths shell-quoted.
-    :rtype: dict
+    :param imds_url: The instance metadata service's base URL.
+    :type imds_url: str
     """
-    return {
-        "delivery_dir": shlex.quote(delivery_dir),
-        "lock_file": shlex.quote(lock_file),
-        "key_file": KEY_FILE,
-        "ciphertext_file": CIPHERTEXT_FILE,
-        "marker_file": MARKER_FILE,
-        "lock_wait": LOCK_WAIT_SECONDS,
-        "fs_type": DELIVERY_FS_TYPE,
-        "exit_unsafe": EXIT_UNSAFE_STORAGE,
-        "exit_registered": EXIT_REGISTERED,
-    }
+
+    def __init__(self, delivery_dir: str = DELIVERY_DIR, lock_file: str = LOCK_FILE, imds_url: str = IMDS_URL):
+        self._delivery_dir = delivery_dir
+        self._lock_file = lock_file
+        self._imds_url = imds_url
+
+    def ciphertext_delivery_command(self, ciphertext: bytes) -> str:
+        """
+        The second command: write the encrypted token to :data:`CIPHERTEXT_FILE`.
+
+        Under the lock it refuses to go on if the delivery directory isn't a ramfs (exit :data:`EXIT_UNSAFE_STORAGE`),
+        has the marker (exit :data:`EXIT_REGISTERED`) or has no key (exit :data:`EXIT_NO_KEY`). It writes a temporary
+        file and renames it, so the receiver never reads half a ciphertext.
+
+        The script holds the ciphertext, base64-encoded, and nothing else secret: only the instance's private key
+        decrypts it.
+
+        :param ciphertext: The token, encrypted to the instance's key.
+        :type ciphertext: bytes
+        :return: The command's script.
+        :rtype: str
+        :raise ValueError: when the ciphertext is empty.
+        """
+        if not ciphertext:
+            raise ValueError("The ciphertext is empty.")
+        ciphertext_b64 = b64encode(ciphertext).decode("ascii")
+        # Only base64 goes into the script, and base64 needs no quoting. Checked anyway: the script runs as root.
+        if not self.is_base64(ciphertext_b64):
+            raise ValueError("The encoded ciphertext isn't plain base64.")
+        return _CIPHERTEXT_DELIVERY.substitute(
+            self._template_values(),
+            ciphertext_b64=ciphertext_b64,
+            exit_no_key=EXIT_NO_KEY,
+        )
+
+    @staticmethod
+    def is_base64(value: str) -> bool:
+        """
+        Tell whether a string is plain, unwrapped base64.
+
+        :param value: The string.
+        :type value: str
+        :return: True when it has only the base64 alphabet and padding.
+        :rtype: bool
+        """
+        return bool(_BASE64.match(value))
+
+    def key_request_command(self) -> str:
+        """
+        The first command: make the instance's key and print it with the signed instance identity document.
+
+        Under the lock it mounts a ramfs at the delivery directory unless one is mounted there, and refuses to go on
+        if the delivery directory isn't a ramfs (exit :data:`EXIT_UNSAFE_STORAGE`) or has the marker (exit
+        :data:`EXIT_REGISTERED`). It makes :data:`KEY_FILE` (RSA, :data:`INSTANCE_KEY_BITS` bits, mode 0600) unless it
+        exists, and prints three lines, each ``<name>=<base64>``: ``key``, the DER of the public key; ``document``, the
+        identity document; ``rsa2048``, the DER of its PKCS#7 signature. The last two come from IMDSv2.
+
+        :return: The command's script.
+        :rtype: str
+        """
+        return _KEY_REQUEST.substitute(
+            self._template_values(),
+            key_bits=INSTANCE_KEY_BITS,
+            imds=shlex.quote(self._imds_url),
+        )
+
+    @staticmethod
+    def oaep_padding() -> padding.OAEP:
+        """
+        The padding both sides use: RSA-OAEP with SHA-256, MGF1 with SHA-256, and no label.
+
+        :return: The padding.
+        :rtype: cryptography.hazmat.primitives.asymmetric.padding.OAEP
+        """
+        return padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+
+    def _template_values(self) -> dict:
+        """
+        The values both command templates share.
+
+        :return: Template values, with the paths shell-quoted.
+        :rtype: dict
+        """
+        return {
+            "delivery_dir": shlex.quote(self._delivery_dir),
+            "lock_file": shlex.quote(self._lock_file),
+            "key_file": KEY_FILE,
+            "ciphertext_file": CIPHERTEXT_FILE,
+            "marker_file": MARKER_FILE,
+            "lock_wait": LOCK_WAIT_SECONDS,
+            "fs_type": DELIVERY_FS_TYPE,
+            "exit_unsafe": EXIT_UNSAFE_STORAGE,
+            "exit_registered": EXIT_REGISTERED,
+        }

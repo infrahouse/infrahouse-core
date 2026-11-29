@@ -63,8 +63,9 @@ AWS Classes
 * **DynamoDBTable** - DynamoDB operations with distributed locking support
 * **Route53 Zone** - DNS record management (add/delete A records)
 * **Secret** - AWS Secrets Manager operations (create, read, update, delete)
-* ``verify_instance_identity()`` - Verify an EC2 instance identity document with its RSA-2048 PKCS#7 signature and
-  AWS's certificate for the region (bundled), and check the instance, account and region it names
+* **InstanceIdentity** - Verify an EC2 instance identity document with its RSA-2048 PKCS#7 signature and AWS's
+  certificate for the region (**InstanceIdentityCertificates**, bundled), and check the instance, account and region
+  it names
 * **AWS Session Management** - SSO login, role assumption, credential handling via
   ``get_session()``, ``get_client()``, ``get_resource()`` helpers
 
@@ -281,14 +282,14 @@ successful registration so that no later delivery is accepted.
 .. code-block:: python
 
     from infrahouse_core.aws.ec2_instance import EC2Instance
-    from infrahouse_core.registration_token_delivery import RegistrationTokenSender, ensure_pending_wait
+    from infrahouse_core.registration_token_delivery import RegistrationTokenSender
 
     # The sender, while the instance waits in its launch lifecycle hook.
     sender = RegistrationTokenSender(EC2Instance(instance_id), account_id, region)
-    public_key = sender.request_key(send_timeout=240)
-    ensure_pending_wait(asg_instance.lifecycle_state)  # no job can have run on it yet
+    sender.request_key(send_timeout=240)
+    sender.ensure_pending_wait(asg_instance.lifecycle_state)  # no job can have run on it yet
     # ... check that GitHub doesn't list the runner, then mint the registration token ...
-    sender.deliver(public_key, registration_token)
+    sender.deliver(registration_token)  # only to the key request_key() verified, once
 
 .. code-block:: python
 

@@ -1,5 +1,5 @@
 """
-Tests for verify_instance_identity(): the PKCS#7 signature over an instance identity document, and the instance,
+Tests for InstanceIdentity.verify(): the PKCS#7 signature over an instance identity document, and the instance,
 account and region the document names. A test signer stands in for AWS's regional key. Nothing here calls AWS.
 """
 
@@ -14,10 +14,14 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import pkcs7
 from cryptography.x509.oid import NameOID
 
-from infrahouse_core.aws.exceptions import IHInstanceIdentityInvalid, IHUnknownRegion
+from infrahouse_core.aws.exceptions import (
+    IHIdentityCertificateExpired,
+    IHInstanceIdentityInvalid,
+    IHUnknownRegion,
+)
 from infrahouse_core.aws.instance_identity import (
-    get_identity_certificate,
-    verify_instance_identity,
+    InstanceIdentity,
+    InstanceIdentityCertificates,
 )
 from tests.identity import (
     ACCOUNT_ID,
@@ -34,14 +38,14 @@ def signer() -> IdentitySigner:
 
 
 @pytest.fixture(scope="module")
-def certificates(signer) -> dict:
-    return {REGION: signer.pem}
+def certificates(signer) -> InstanceIdentityCertificates:
+    return InstanceIdentityCertificates({REGION: signer.pem})
 
 
 def _verify(document, signature, certificates, **overrides):
     expected = {"instance_id": INSTANCE_ID, "account_id": ACCOUNT_ID, "region": REGION}
     expected.update(overrides)
-    return verify_instance_identity(document, signature, certificates=certificates, **expected)
+    return InstanceIdentity(document, signature, certificates=certificates).verify(**expected)
 
 
 @pytest.mark.parametrize(
@@ -110,7 +114,7 @@ def test_other_region_certificate_is_not_used(signer):
     """A document signed with another region's key doesn't verify with the expected region's certificate."""
     other_region = IdentitySigner.generate("Test AWS us-east-1")
     document = make_document()
-    certificates = {REGION: signer.pem, "us-east-1": other_region.pem}
+    certificates = InstanceIdentityCertificates({REGION: signer.pem, "us-east-1": other_region.pem})
     with pytest.raises(IHInstanceIdentityInvalid, match="doesn't verify"):
         _verify(document, other_region.sign(document), certificates)
 
@@ -125,15 +129,15 @@ def test_unknown_region(signer, certificates):
 def test_unknown_region_in_the_bundle():
     """The bundle that ships with the package has no certificate for a made-up region."""
     with pytest.raises(IHUnknownRegion, match="xx-south-9"):
-        get_identity_certificate("xx-south-9")
+        InstanceIdentityCertificates().certificate("xx-south-9")
 
 
 def test_expired_certificate():
-    """A certificate outside its validity period is refused."""
+    """A certificate outside its validity period is refused, with its own exception."""
     expired = IdentitySigner.generate(not_before=datetime.now(timezone.utc) - timedelta(days=60), days=30)
     document = make_document()
-    with pytest.raises(IHUnknownRegion, match="not now"):
-        _verify(document, expired.sign(document), {REGION: expired.pem})
+    with pytest.raises(IHIdentityCertificateExpired, match="not now"):
+        _verify(document, expired.sign(document), InstanceIdentityCertificates({REGION: expired.pem}))
 
 
 def test_tampered_document_detached(signer, certificates):
@@ -293,5 +297,24 @@ def test_certificate_without_rsa_key(signer):
     document = make_document()
     with pytest.raises(IHInstanceIdentityInvalid, match="RSA"):
         _verify(
-            document, signer.sign(document), {REGION: certificate.public_bytes(serialization.Encoding.PEM).decode()}
+            document,
+            signer.sign(document),
+            InstanceIdentityCertificates({REGION: certificate.public_bytes(serialization.Encoding.PEM).decode()}),
         )
+
+
+def test_bundle_is_the_default(signer):
+    """Without certificates, the bundle is used: the test signer isn't AWS, so its signature doesn't verify."""
+    document = make_document()
+    with pytest.raises(IHInstanceIdentityInvalid, match="doesn't verify"):
+        InstanceIdentity(document, signer.sign(document)).verify(
+            instance_id=INSTANCE_ID, account_id=ACCOUNT_ID, region=REGION
+        )
+
+
+def test_no_unverified_accessor(signer, certificates):
+    """The document's content is reachable only through verify(): no public attribute holds the document."""
+    document = make_document()
+    identity = InstanceIdentity(document, signer.sign(document), certificates=certificates)
+    public = [name for name in dir(identity) if not name.startswith("_")]
+    assert public == ["verify"]

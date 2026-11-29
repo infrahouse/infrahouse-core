@@ -23,17 +23,23 @@ from infrahouse_core.registration_token_delivery import (
     protocol,
     receiver,
 )
-from infrahouse_core.registration_token_delivery.receiver import filesystem_type
+from infrahouse_core.registration_token_delivery.protocol import DeliveryProtocol
+from infrahouse_core.registration_token_delivery.receiver import MountTable
 from tests.identity import ACCOUNT_ID, REGION
 from tests.registration_token_delivery.conftest import NEEDS_SHELL
 
 TOKEN = "AABBCCDDEEFFGGHHIIJJKKLLMMNNO"
 
+# The production paths: FakeInstance.run() points them at the simulated instance.
+PROTOCOL = DeliveryProtocol()
+
 
 def _deliver(instance, certificates, token=TOKEN):
-    """What the Lambda does: the key request, then the delivery."""
+    """What the Lambda does: the key request, the lifecycle state check, then the delivery."""
     sender = RegistrationTokenSender(instance, ACCOUNT_ID, REGION, certificates=certificates)
-    sender.deliver(sender.request_key(), token)
+    sender.request_key()
+    sender.ensure_pending_wait("Pending:Wait")
+    sender.deliver(token)
 
 
 def _assert_cleaned_up(instance):
@@ -75,8 +81,8 @@ def test_late_delivery_after_marker(instance, certificates):
     with instance.receiver().registration_token():
         pass
 
-    assert instance.run(protocol.key_request_command()).exit_code == protocol.EXIT_REGISTERED
-    assert instance.run(protocol.ciphertext_delivery_command(os.urandom(256))).exit_code == protocol.EXIT_REGISTERED
+    assert instance.run(PROTOCOL.key_request_command()).exit_code == protocol.EXIT_REGISTERED
+    assert instance.run(PROTOCOL.ciphertext_delivery_command(os.urandom(256))).exit_code == protocol.EXIT_REGISTERED
     _assert_cleaned_up(instance)
 
 
@@ -95,7 +101,7 @@ def test_not_ramfs(instance, certificates):
 @NEEDS_SHELL
 def test_no_delivery(instance):
     """The key request ran but no ciphertext came: the key is deleted too."""
-    assert instance.run(protocol.key_request_command()).exit_code == 0
+    assert instance.run(PROTOCOL.key_request_command()).exit_code == 0
     with pytest.raises(IHTokenDeliveryTimeout):
         with instance.receiver(wait_seconds=0.05).registration_token():
             pytest.fail("No token was delivered.")
@@ -145,7 +151,7 @@ def test_ciphertext_for_another_key(instance, certificates):
     """A ciphertext made for another instance's key doesn't decrypt here."""
     _deliver(instance, certificates)
     instance.key.unlink()
-    assert instance.run(protocol.key_request_command()).exit_code == 0  # a new key; the old ciphertext stays
+    assert instance.run(PROTOCOL.key_request_command()).exit_code == 0  # a new key; the old ciphertext stays
     with pytest.raises(IHTokenDeliveryFailed, match="doesn't decrypt"):
         with instance.receiver().registration_token():
             pytest.fail("The ciphertext is for another key.")
@@ -220,13 +226,13 @@ def test_filesystem_type(tmp_path, path, expected):
         "ramfs /run/gha-registration ramfs rw,mode=700 0 0\n"
         "/dev/sdb /srv/with\\040space ext4 rw 0 0\n"
     )
-    assert filesystem_type(path, mounts_file=str(mounts)) == expected
+    assert MountTable(str(mounts)).filesystem_type(path) == expected
 
 
 def test_filesystem_type_unknown(tmp_path):
     mounts = tmp_path / "mounts"
     mounts.write_text("tmpfs /run tmpfs rw 0 0\n")
-    assert filesystem_type("/var/lib", mounts_file=str(mounts)) is None
+    assert MountTable(str(mounts)).filesystem_type("/var/lib") is None
 
 
 @NEEDS_SHELL

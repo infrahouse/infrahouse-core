@@ -16,6 +16,9 @@ can read::
                        user="github-runner", umask=0o022, check=True)
 
 If the block raises, the key and the ciphertext are deleted and no marker is left.
+
+The receiver reads the delivery directory's file system type from the mount table, :class:`MountTable`, because
+``os.statvfs`` has no ``f_type``.
 """
 
 import fcntl
@@ -44,7 +47,7 @@ from infrahouse_core.registration_token_delivery.protocol import (
     LOCK_WAIT_SECONDS,
     MARKER_FILE,
     MAX_KEY_BITS,
-    oaep_padding,
+    DeliveryProtocol,
 )
 
 LOG = getLogger(__name__)
@@ -87,7 +90,7 @@ class RegistrationTokenReceiver:
         self._poll_seconds = poll_seconds
         self._delivery_dir = delivery_dir
         self._lock_file = lock_file
-        self._mounts_file = mounts_file
+        self._mount_table = MountTable(mounts_file)
 
     @property
     def is_registered(self) -> bool:
@@ -168,7 +171,7 @@ class RegistrationTokenReceiver:
             raise IHTokenDeliveryFailed("The delivery key isn't an RSA key.")
 
         try:
-            plaintext = private_key.decrypt(ciphertext, oaep_padding())
+            plaintext = private_key.decrypt(ciphertext, DeliveryProtocol.oaep_padding())
             token = plaintext.decode("ascii")
         except (ValueError, UnicodeDecodeError):
             # Not chained, so that no traceback carries the plaintext.
@@ -194,7 +197,7 @@ class RegistrationTokenReceiver:
 
         :raise IHUnsafeDeliveryStorage: when it isn't.
         """
-        fs_type = filesystem_type(self._delivery_dir, mounts_file=self._mounts_file)
+        fs_type = self._mount_table.filesystem_type(self._delivery_dir)
         if fs_type != DELIVERY_FS_TYPE:
             raise IHUnsafeDeliveryStorage(
                 f"{self._delivery_dir} is {fs_type}, not {DELIVERY_FS_TYPE}: refusing to use the key there."
@@ -253,65 +256,71 @@ class RegistrationTokenReceiver:
             sleep(self._poll_seconds)
 
 
-def filesystem_type(path: str, mounts_file: str = MOUNTS_FILE) -> Optional[str]:
+class MountTable:  # pylint: disable=too-few-public-methods
     """
-    Return the type of the file system a path is on, from the mount table.
+    The mount table, in ``/proc/mounts`` format: which file system a path is on.
 
-    The path's mount is the mount table's longest mount point that contains it; of several mounts on the same mount
-    point, the last one, which is on top.
-
-    :param path: The path.
-    :type path: str
-    :param mounts_file: The mount table, in ``/proc/mounts`` format.
+    :param mounts_file: The mount table. Only tests change it.
     :type mounts_file: str
-    :return: The file system type, or None when no mount contains the path.
-    :rtype: str
     """
-    real_path = osp.realpath(path)
-    best_length = -1
-    best_type: Optional[str] = None
-    for mount_point, fs_type in _read_mounts(mounts_file):
-        contains = real_path == mount_point or real_path.startswith(mount_point.rstrip("/") + "/")
-        if contains and len(mount_point) >= best_length:
-            best_length, best_type = len(mount_point), fs_type
-    return best_type
 
+    def __init__(self, mounts_file: str = MOUNTS_FILE):
+        self._mounts_file = mounts_file
 
-def _read_mounts(mounts_file: str) -> List[Tuple[str, str]]:
-    """
-    Read the mount points and file system types from a mount table.
+    def filesystem_type(self, path: str) -> Optional[str]:
+        """
+        Return the type of the file system a path is on.
 
-    :param mounts_file: The mount table, in ``/proc/mounts`` format.
-    :type mounts_file: str
-    :return: ``(mount point, file system type)`` in the table's order.
-    :rtype: list
-    """
-    mounts = []
-    with open(mounts_file, encoding="utf-8") as table:
-        for line in table:
-            fields = line.split()
-            if len(fields) >= 3:
-                mounts.append((_unescape(fields[1]), fields[2]))
-    return mounts
+        The path's mount is the mount table's longest mount point that contains it; of several mounts on the same
+        mount point, the last one, which is on top. The table is read on every call.
 
+        :param path: The path.
+        :type path: str
+        :return: The file system type, or None when no mount contains the path.
+        :rtype: str
+        """
+        real_path = osp.realpath(path)
+        best_length = -1
+        best_type: Optional[str] = None
+        for mount_point, fs_type in self._read_mounts():
+            contains = real_path == mount_point or real_path.startswith(mount_point.rstrip("/") + "/")
+            if contains and len(mount_point) >= best_length:
+                best_length, best_type = len(mount_point), fs_type
+        return best_type
 
-def _unescape(field: str) -> str:
-    """
-    Undo the mount table's octal escapes (``\\040`` for a space, for example).
+    def _read_mounts(self) -> List[Tuple[str, str]]:
+        """
+        Read the mount points and file system types from the mount table.
 
-    :param field: The field.
-    :type field: str
-    :return: The unescaped field.
-    :rtype: str
-    """
-    result = []
-    index = 0
-    while index < len(field):
-        escape = field[index + 1 : index + 4]
-        if field[index] == "\\" and len(escape) == 3 and all(character in "01234567" for character in escape):
-            result.append(chr(int(escape, 8)))
-            index += 4
-        else:
-            result.append(field[index])
-            index += 1
-    return "".join(result)
+        :return: ``(mount point, file system type)`` in the table's order.
+        :rtype: list
+        """
+        mounts = []
+        with open(self._mounts_file, encoding="utf-8") as table:
+            for line in table:
+                fields = line.split()
+                if len(fields) >= 3:
+                    mounts.append((self._unescape(fields[1]), fields[2]))
+        return mounts
+
+    @staticmethod
+    def _unescape(field: str) -> str:
+        """
+        Undo the mount table's octal escapes (``\\040`` for a space, for example).
+
+        :param field: The field.
+        :type field: str
+        :return: The unescaped field.
+        :rtype: str
+        """
+        result = []
+        index = 0
+        while index < len(field):
+            escape = field[index + 1 : index + 4]
+            if field[index] == "\\" and len(escape) == 3 and all(character in "01234567" for character in escape):
+                result.append(chr(int(escape, 8)))
+                index += 4
+            else:
+                result.append(field[index])
+                index += 1
+        return "".join(result)

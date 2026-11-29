@@ -55,3 +55,7 @@ class IHInstanceIdentityInvalid(IHInstanceIdentityException):
 
 class IHUnknownRegion(IHInstanceIdentityException):
     """There is no AWS certificate for the region to verify an instance identity document with"""
+
+
+class IHIdentityCertificateExpired(IHInstanceIdentityException):
+    """The region's instance identity certificate isn't valid now: it expired, or isn't valid yet"""

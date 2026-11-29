@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Tuple
 
 import pytest
 
+from infrahouse_core.aws.instance_identity import InstanceIdentityCertificates
 from infrahouse_core.registration_token_delivery import protocol
 from infrahouse_core.registration_token_delivery.receiver import (
     RegistrationTokenReceiver,
@@ -164,8 +165,8 @@ def signer() -> IdentitySigner:
 
 
 @pytest.fixture(scope="session")
-def certificates(signer) -> Dict[str, str]:
-    return {REGION: signer.pem}
+def certificates(signer) -> InstanceIdentityCertificates:
+    return InstanceIdentityCertificates({REGION: signer.pem})
 
 
 @pytest.fixture
