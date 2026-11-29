@@ -63,6 +63,8 @@ AWS Classes
 * **DynamoDBTable** - DynamoDB operations with distributed locking support
 * **Route53 Zone** - DNS record management (add/delete A records)
 * **Secret** - AWS Secrets Manager operations (create, read, update, delete)
+* ``verify_instance_identity()`` - Verify an EC2 instance identity document with its RSA-2048 PKCS#7 signature and
+  AWS's certificate for the region (bundled), and check the instance, account and region it names
 * **AWS Session Management** - SSO login, role assumption, credential handling via
   ``get_session()``, ``get_client()``, ``get_resource()`` helpers
 
@@ -75,6 +77,8 @@ GitHub Integration
   signed in KMS (**KMSSigner**) or with a PEM key in AWS Secrets Manager (**PEMSecretSigner**)
 * ``get_tmp_token()`` - Token generation from GitHub App credentials stored in AWS Secrets Manager
 * GitHub REST API calls retry dropped connections, 429 and 5xx responses with exponential backoff
+* **RegistrationTokenSender** / **RegistrationTokenReceiver** - Deliver a runner registration token to a new EC2
+  instance over SSM, encrypted to a key the instance makes in a ramfs, after verifying its signed identity document
 
 Orchestrator
 ~~~~~~~~~~~~~
@@ -262,6 +266,43 @@ must allow it too, for example the default key policy, which delegates to IAM:
     }
 
 Code that takes a ``GitHubTokenSource``, the interface, works with any source, such as a token broker added later.
+
+
+Runner Registration Token over SSM
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``infrahouse_core.registration_token_delivery`` gives a new runner instance its registration token without the token
+being in an SSM parameter or output, a secret or a file. The sender (a registration Lambda) has the instance make an
+RSA key in a ramfs at ``/run/gha-registration`` and accepts it only with an identity document that AWS signed for that
+instance, account and region. It then writes the token encrypted with RSA-OAEP (SHA-256). The receiver, root on the
+instance, decrypts it in memory, deletes the key and the ciphertext on every exit, and leaves a marker after a
+successful registration so that no later delivery is accepted.
+
+.. code-block:: python
+
+    from infrahouse_core.aws.ec2_instance import EC2Instance
+    from infrahouse_core.registration_token_delivery import RegistrationTokenSender, ensure_pending_wait
+
+    # The sender, while the instance waits in its launch lifecycle hook.
+    sender = RegistrationTokenSender(EC2Instance(instance_id), account_id, region)
+    public_key = sender.request_key(send_timeout=240)
+    ensure_pending_wait(asg_instance.lifecycle_state)  # no job can have run on it yet
+    # ... check that GitHub doesn't list the runner, then mint the registration token ...
+    sender.deliver(public_key, registration_token)
+
+.. code-block:: python
+
+    from infrahouse_core.registration_token_delivery import RegistrationTokenReceiver
+
+    # The receiver, as root on the instance. Pass the token in the environment, never in argv.
+    with RegistrationTokenReceiver().registration_token() as token:
+        subprocess.run(
+            [config_sh, "--url", url, "--unattended", "--disableupdate"],
+            env={"ACTIONS_RUNNER_INPUT_TOKEN": token, "PATH": "/usr/bin:/bin"},
+            user="github-runner",
+            umask=0o022,
+            check=True,
+        )
 
 
 Contributing

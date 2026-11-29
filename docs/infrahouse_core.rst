@@ -9,6 +9,7 @@ Subpackages
 
    infrahouse_core.aws
    infrahouse_core.orchestrator
+   infrahouse_core.registration_token_delivery
 
 Submodules
 ----------

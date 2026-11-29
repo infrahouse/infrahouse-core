@@ -1,0 +1,165 @@
+"""
+Tests for the protocol's two commands, run in bash on a simulated instance (see conftest.py).
+"""
+
+import base64
+import fcntl
+import os
+import stat
+import threading
+import time
+
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+from infrahouse_core.registration_token_delivery import protocol
+from tests.registration_token_delivery.conftest import IMDS_TOKEN, NEEDS_SHELL
+
+pytestmark = NEEDS_SHELL
+
+
+def _fields(stdout: str) -> dict:
+    return dict(line.split("=", 1) for line in stdout.splitlines())
+
+
+def _mode(path) -> int:
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+def test_key_request(instance):
+    """The key request makes a 0600 RSA-2048 key and prints it with the document and the signature from IMDSv2."""
+    result = instance.run(protocol.key_request_command())
+    assert result.exit_code == 0, result.stderr
+
+    fields = _fields(result.stdout)
+    assert list(fields) == list(protocol.REPLY_FIELDS)
+
+    private_key = serialization.load_pem_private_key(instance.key.read_bytes(), password=None)
+    assert isinstance(private_key, rsa.RSAPrivateKey)
+    assert private_key.key_size == protocol.INSTANCE_KEY_BITS
+    assert _mode(instance.key) == 0o600
+    assert _mode(instance.delivery_dir) == 0o700
+    assert base64.b64decode(fields["key"]) == private_key.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    assert base64.b64decode(fields["document"]) == (instance.root / "document").read_bytes()
+    assert fields["rsa2048"] == (instance.root / "rsa2048").read_text().replace("\n", "")
+
+    # IMDSv2: a session token first, then the dynamic data with it.
+    log = instance.log.read_text()
+    assert "-X PUT" in log
+    assert f"X-aws-ec2-metadata-token: {IMDS_TOKEN}" in log
+
+
+def test_key_request_mounts_ramfs(instance):
+    """When the delivery directory isn't a mount point, the key request mounts a ramfs on it."""
+    instance.mounted = False
+    assert instance.run(protocol.key_request_command()).exit_code == 0
+    assert f"-t ramfs -o mode=0700 ramfs {instance.delivery_dir}" in instance.log.read_text()
+
+
+def test_key_request_keeps_existing_mount(instance):
+    assert instance.run(protocol.key_request_command()).exit_code == 0
+    assert "-t ramfs" not in instance.log.read_text()
+
+
+def test_key_request_reuses_the_key(instance):
+    """A repeated key request (a duplicate Lambda invocation) prints the same key."""
+    first = _fields(instance.run(protocol.key_request_command()).stdout)["key"]
+    second = _fields(instance.run(protocol.key_request_command()).stdout)["key"]
+    assert first == second
+
+
+@pytest.mark.parametrize("fs_type", ["tmpfs", "ext4"])
+def test_key_request_refuses_non_ramfs(instance, fs_type):
+    """On anything but a ramfs, which could be swapped or is on disk, no key is made."""
+    instance.fs_type = fs_type
+    result = instance.run(protocol.key_request_command())
+    assert result.exit_code == protocol.EXIT_UNSAFE_STORAGE
+    assert f"not {protocol.DELIVERY_FS_TYPE}" in result.stderr
+    assert result.stdout == ""
+    assert not instance.key.exists()
+
+
+def test_key_request_refuses_after_marker(instance):
+    """A registered runner makes no new key."""
+    instance.delivery_dir.mkdir()
+    instance.marker.touch()
+    result = instance.run(protocol.key_request_command())
+    assert result.exit_code == protocol.EXIT_REGISTERED
+    assert result.stdout == ""
+    assert not instance.key.exists()
+
+
+def test_key_request_fails_without_imds(instance):
+    """When IMDS doesn't answer, the command fails and prints nothing."""
+    (instance.root / "rsa2048").unlink()
+    result = instance.run(protocol.key_request_command())
+    assert result.exit_code != 0
+    assert result.stdout == ""
+
+
+def test_ciphertext_delivery(instance):
+    """The ciphertext lands whole, mode 0600, with no temporary file left."""
+    assert instance.run(protocol.key_request_command()).exit_code == 0
+    ciphertext = os.urandom(256)
+    result = instance.run(protocol.ciphertext_delivery_command(ciphertext))
+    assert result.exit_code == 0, result.stderr
+    assert instance.ciphertext.read_bytes() == ciphertext
+    assert _mode(instance.ciphertext) == 0o600
+    assert not (instance.delivery_dir / f"{protocol.CIPHERTEXT_FILE}.tmp").exists()
+
+
+def test_ciphertext_delivery_refuses_after_marker(instance):
+    """A late delivery to a registered runner writes nothing."""
+    assert instance.run(protocol.key_request_command()).exit_code == 0
+    instance.marker.touch()
+    result = instance.run(protocol.ciphertext_delivery_command(os.urandom(256)))
+    assert result.exit_code == protocol.EXIT_REGISTERED
+    assert not instance.ciphertext.exists()
+
+
+def test_ciphertext_delivery_needs_a_key(instance):
+    instance.delivery_dir.mkdir()
+    result = instance.run(protocol.ciphertext_delivery_command(os.urandom(256)))
+    assert result.exit_code == protocol.EXIT_NO_KEY
+    assert not instance.ciphertext.exists()
+
+
+def test_ciphertext_delivery_refuses_non_ramfs(instance):
+    assert instance.run(protocol.key_request_command()).exit_code == 0
+    instance.fs_type = "tmpfs"
+    result = instance.run(protocol.ciphertext_delivery_command(os.urandom(256)))
+    assert result.exit_code == protocol.EXIT_UNSAFE_STORAGE
+    assert not instance.ciphertext.exists()
+
+
+def test_ciphertext_delivery_command_holds_only_base64():
+    ciphertext = os.urandom(256)
+    command = protocol.ciphertext_delivery_command(ciphertext)
+    encoded = base64.b64encode(ciphertext).decode()
+    assert encoded in command
+    assert protocol.is_base64(encoded)
+
+
+def test_ciphertext_delivery_command_refuses_empty():
+    with pytest.raises(ValueError):
+        protocol.ciphertext_delivery_command(b"")
+
+
+def test_commands_wait_for_the_lock(instance):
+    """A command doesn't touch the delivery while someone else (the receiver) holds the lock."""
+    instance.delivery_dir.mkdir()
+    results = []
+    thread = threading.Thread(target=lambda: results.append(instance.run(protocol.key_request_command())))
+    with open(instance.lock_file, "w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        thread.start()
+        time.sleep(0.5)
+        assert thread.is_alive()
+        assert not instance.key.exists()
+    # Closing the file releases the lock.
+    thread.join(timeout=30)
+    assert results[0].exit_code == 0
+    assert instance.key.exists()

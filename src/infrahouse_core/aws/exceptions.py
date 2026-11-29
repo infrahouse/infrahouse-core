@@ -43,3 +43,15 @@ class IHSecretsManagerException(IHAWSException):
 
 class IHSecretNotFound(IHSecretsManagerException):
     """Requested secret doesn't exist"""
+
+
+class IHInstanceIdentityException(IHAWSException):
+    """Instance identity document related InfraHouse exception"""
+
+
+class IHInstanceIdentityInvalid(IHInstanceIdentityException):
+    """The instance identity document or its signature failed verification"""
+
+
+class IHUnknownRegion(IHInstanceIdentityException):
+    """There is no AWS certificate for the region to verify an instance identity document with"""
