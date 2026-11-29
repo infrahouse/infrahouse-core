@@ -5,10 +5,12 @@ Architecture
 Module Overview
 ===============
 
-InfraHouse Core is organized into two main areas:
+InfraHouse Core is organized into three main areas:
 
 - **aws** -- AWS service wrappers with consistent session, credential, and role-assumption handling.
 - **github** -- GitHub Actions runner management via the GitHub API, and GitHub App installation tokens.
+- **registration_token_delivery** -- Delivers a runner registration token to a new EC2 instance over SSM, encrypted
+  to a key the instance makes for it, after verifying the instance's signed identity document.
 
 Supporting modules provide logging, timeouts, filesystem helpers, and input validation.
 
@@ -21,10 +23,12 @@ Supporting modules provide logging, timeouts, filesystem helpers, and input vali
     │   ├── ec2_instance.py      # EC2 + SSM command execution
     │   ├── dynamodb.py          # DynamoDB table + distributed locking
     │   ├── secretsmanager.py    # Secrets Manager wrapper
+    │   ├── instance_identity.py # Verify signed EC2 instance identity documents
     │   ├── route53/zone.py      # DNS record management
     │   ├── config.py            # ~/.aws/config parser
     │   └── ...                  # ACM, CloudFront, ECS, IAM, S3, etc.
     ├── orchestrator/            # RAFT cluster coordination
+    ├── registration_token_delivery/  # Runner registration token over SSM
     ├── github.py                # GitHub Actions runner management
     ├── logging.py               # stdout/stderr log routing
     ├── timeout.py               # SIGALRM-based timeout context manager

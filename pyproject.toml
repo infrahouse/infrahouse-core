@@ -35,6 +35,8 @@ classifiers = [
 ]
 license = {text = "Apache Software License 2.0"}
 dependencies = [
+    # PKCS#7 parsing, to verify EC2 instance identity documents (cryptography can sign PKCS#7, not verify it).
+    "asn1crypto ~= 1.5",
     "boto3 ~= 1.36",
     "cached-property ~= 2.0",
     # cryptography is a transitive dependency (PyGithub -> pyjwt[crypto]). This

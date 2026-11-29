@@ -196,6 +196,14 @@ infrahouse\_core.aws.exceptions module
    :undoc-members:
    :show-inheritance:
 
+infrahouse\_core.aws.instance\_identity module
+----------------------------------------------
+
+.. automodule:: infrahouse_core.aws.instance_identity
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 infrahouse\_core.aws.internet\_gateway module
 ---------------------------------------------
 
