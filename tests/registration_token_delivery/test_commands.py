@@ -16,7 +16,11 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from infrahouse_core.registration_token_delivery import protocol
 from infrahouse_core.registration_token_delivery.protocol import DeliveryProtocol
-from tests.registration_token_delivery.conftest import IMDS_TOKEN, NEEDS_SHELL
+from tests.registration_token_delivery.conftest import (
+    IMDS_TOKEN,
+    NEEDS_SHELL,
+    bash_script,
+)
 
 pytestmark = NEEDS_SHELL
 
@@ -211,16 +215,23 @@ def test_commands_wait_for_the_lock(instance):
     assert instance.key.exists()
 
 
-def test_commands_use_their_paths():
-    """The commands hold the protocol's paths, shell-quoted: the defaults, or the ones it was made with."""
+def test_commands_hand_the_script_to_bash():
+    """Each command is a single command for the SSM agent's sh, which runs the bash script in bash."""
     for command in (PROTOCOL.key_request_command(), PROTOCOL.ciphertext_delivery_command(b"x")):
-        assert f"delivery_dir={protocol.DELIVERY_DIR}\n" in command
-        assert f"exec 9>{protocol.LOCK_FILE}\n" in command
-    assert protocol.IMDS_URL in PROTOCOL.key_request_command()
+        assert command.startswith("exec /bin/bash -c '")
+        assert bash_script(command).startswith("set -euo pipefail\n")
+
+
+def test_commands_use_their_paths():
+    """The scripts hold the protocol's paths, shell-quoted: the defaults, or the ones it was made with."""
+    for command in (PROTOCOL.key_request_command(), PROTOCOL.ciphertext_delivery_command(b"x")):
+        assert f"delivery_dir={protocol.DELIVERY_DIR}\n" in bash_script(command)
+        assert f"exec 9>{protocol.LOCK_FILE}\n" in bash_script(command)
+    assert protocol.IMDS_URL in bash_script(PROTOCOL.key_request_command())
 
     other = DeliveryProtocol(delivery_dir="/tmp/with space", lock_file="/tmp/l.lock", imds_url="http://imds.test/x")
     for command in (other.key_request_command(), other.ciphertext_delivery_command(b"x")):
-        assert "delivery_dir='/tmp/with space'\n" in command
-        assert "exec 9>/tmp/l.lock\n" in command
+        assert "delivery_dir='/tmp/with space'\n" in bash_script(command)
+        assert "exec 9>/tmp/l.lock\n" in bash_script(command)
         assert protocol.DELIVERY_DIR not in command
-    assert "http://imds.test/x/api/token" in other.key_request_command()
+    assert "http://imds.test/x/api/token" in bash_script(other.key_request_command())

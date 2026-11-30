@@ -55,6 +55,18 @@ esac
 }
 
 
+def bash_script(command: str) -> str:
+    """
+    The script a protocol command hands to bash.
+
+    :param command: ``exec /bin/bash -c`` and the script, quoted.
+    :return: The script, unquoted.
+    """
+    argv = shlex.split(command)
+    assert argv[:3] == ["exec", "/bin/bash", "-c"] and len(argv) == 4, command
+    return argv[3]
+
+
 @dataclass
 class CommandResult:
     """What a command returned."""

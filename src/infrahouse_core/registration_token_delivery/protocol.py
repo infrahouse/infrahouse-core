@@ -1,9 +1,15 @@
 """
 The registration token delivery protocol: where the files are, and the two commands the sender runs on the instance.
 
-Both commands are ``AWS-RunShellScript`` scripts, which the SSM agent runs as root. They are shell rather than Python
-because the first one runs as soon as the SSM agent is online, which can be before cloud-init has installed any
-InfraHouse package on the instance. They need only bash, coreutils, util-linux, OpenSSL and curl.
+Both commands are ``AWS-RunShellScript`` commands, which the SSM agent runs as root. They are shell rather than
+Python because the first one runs as soon as the SSM agent is online, which can be before cloud-init has installed any
+InfraHouse package on the instance.
+
+The agent writes a command to ``_script.sh`` and runs it with ``sh``, which is dash on Ubuntu, but the protocol's
+scripts are bash (``set -o pipefail``, ``[[ ]]``). So each command is a single ``sh`` command that hands its script
+to bash: ``exec /bin/bash -c '<script>'``. It works whatever ``sh`` is and however the agent runs the file, and ``exec``
+makes the script's exit code the command's. The commands need only bash at ``/bin/bash``, coreutils, util-linux,
+OpenSSL and curl.
 
 :class:`DeliveryProtocol` builds the two commands. Both commands, and
 :class:`~infrahouse_core.registration_token_delivery.receiver.RegistrationTokenReceiver`, take the lock
@@ -137,11 +143,11 @@ class DeliveryProtocol:
         file and renames it, so the receiver never reads half a ciphertext.
 
         The script holds the ciphertext, base64-encoded, and nothing else secret: only the instance's private key
-        decrypts it.
+        decrypts it. The command hands the script to bash (see the module's docstring).
 
         :param ciphertext: The token, encrypted to the instance's key.
         :type ciphertext: bytes
-        :return: The command's script.
+        :return: The command: ``exec /bin/bash -c`` and the script, quoted.
         :rtype: str
         :raise ValueError: when the ciphertext is empty.
         """
@@ -151,10 +157,12 @@ class DeliveryProtocol:
         # Only base64 goes into the script, and base64 needs no quoting. Checked anyway: the script runs as root.
         if not self.is_base64(ciphertext_b64):
             raise ValueError("The encoded ciphertext isn't plain base64.")
-        return _CIPHERTEXT_DELIVERY.substitute(
-            self._template_values(),
-            ciphertext_b64=ciphertext_b64,
-            exit_no_key=EXIT_NO_KEY,
+        return self._bash_command(
+            _CIPHERTEXT_DELIVERY.substitute(
+                self._template_values(),
+                ciphertext_b64=ciphertext_b64,
+                exit_no_key=EXIT_NO_KEY,
+            )
         )
 
     @staticmethod
@@ -177,15 +185,18 @@ class DeliveryProtocol:
         if the delivery directory isn't a ramfs (exit :data:`EXIT_UNSAFE_STORAGE`) or has the marker (exit
         :data:`EXIT_REGISTERED`). It makes :data:`KEY_FILE` (RSA, :data:`INSTANCE_KEY_BITS` bits, mode 0600) unless it
         exists, and prints three lines, each ``<name>=<base64>``: ``key``, the DER of the public key; ``document``, the
-        identity document; ``rsa2048``, the DER of its PKCS#7 signature. The last two come from IMDSv2.
+        identity document; ``rsa2048``, the DER of its PKCS#7 signature. The last two come from IMDSv2. The command
+        hands the script to bash (see the module's docstring).
 
-        :return: The command's script.
+        :return: The command: ``exec /bin/bash -c`` and the script, quoted.
         :rtype: str
         """
-        return _KEY_REQUEST.substitute(
-            self._template_values(),
-            key_bits=INSTANCE_KEY_BITS,
-            imds=shlex.quote(self._imds_url),
+        return self._bash_command(
+            _KEY_REQUEST.substitute(
+                self._template_values(),
+                key_bits=INSTANCE_KEY_BITS,
+                imds=shlex.quote(self._imds_url),
+            )
         )
 
     @staticmethod
@@ -197,6 +208,19 @@ class DeliveryProtocol:
         :rtype: cryptography.hazmat.primitives.asymmetric.padding.OAEP
         """
         return padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+
+    @staticmethod
+    def _bash_command(script: str) -> str:
+        """
+        The command that runs a script in bash, for the SSM agent's ``sh``, which is dash on Ubuntu.
+
+        :param script: The bash script.
+        :type script: str
+        :return: ``exec /bin/bash -c`` and the script, quoted: a single ``sh`` command, whose exit code is the
+            script's.
+        :rtype: str
+        """
+        return "exec /bin/bash -c " + shlex.quote(script)
 
     def _template_values(self) -> dict:
         """

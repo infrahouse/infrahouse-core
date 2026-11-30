@@ -22,7 +22,7 @@ from infrahouse_core.registration_token_delivery import (
 )
 from infrahouse_core.registration_token_delivery.protocol import DeliveryProtocol
 from tests.identity import ACCOUNT_ID, REGION, IdentitySigner, make_document
-from tests.registration_token_delivery.conftest import NEEDS_SHELL
+from tests.registration_token_delivery.conftest import NEEDS_SHELL, bash_script
 
 TOKEN = "AABBCCDDEEFFGGHHIIJJKKLLMMNNO"
 
@@ -245,7 +245,7 @@ def test_deliver_encrypts_to_the_verified_key(signer, certificates):
     sender, instance, key = _verified_sender(signer, certificates, (0, "", ""))
     sender.deliver(TOKEN)
     assert len(instance.commands) == 2
-    encoded = instance.commands[1].split("printf '%s' ", 1)[1].split(" ", 1)[0]
+    encoded = bash_script(instance.commands[1]).split("printf '%s' ", 1)[1].split(" ", 1)[0]
     assert key.decrypt(base64.b64decode(encoded), DeliveryProtocol.oaep_padding()).decode() == TOKEN
 
 
