@@ -1,11 +1,14 @@
 """
-Tests for the protocol's two commands, run in bash on a simulated instance (see conftest.py).
+Tests for the protocol's two commands, run as the SSM agent runs them, on a simulated instance (see conftest.py).
 """
 
 import base64
 import fcntl
 import os
+import shlex
+import shutil
 import stat
+import subprocess
 import threading
 import time
 
@@ -15,12 +18,44 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from infrahouse_core.registration_token_delivery import protocol
 from infrahouse_core.registration_token_delivery.protocol import DeliveryProtocol
-from tests.registration_token_delivery.conftest import IMDS_TOKEN, NEEDS_SHELL
+from tests.registration_token_delivery.conftest import (
+    IMDS_TOKEN,
+    NEEDS_SHELL,
+    bash_script,
+)
 
 pytestmark = NEEDS_SHELL
 
+NEEDS_DASH = pytest.mark.skipif(
+    shutil.which("dash") is None,
+    reason="dash isn't installed. It is /bin/sh on Ubuntu, where the SSM agent runs the commands with sh; "
+    "a /bin/sh that is bash runs bash-only syntax, so it can't stand in for dash.",
+)
+
 # The production paths: FakeInstance.run() points them at the simulated instance.
 PROTOCOL = DeliveryProtocol()
+
+
+# A ciphertext whose base64 has both "+" and "/".
+CIPHERTEXT = bytes(range(256))
+# What every command starts with: what the SSM agent's sh runs.
+BASH_PREFIX = "exec /bin/bash -c "
+
+
+def _commands_and_scripts(monkeypatch) -> list:
+    """
+    Both commands, each with the script its template makes: what the command must hand to bash, byte for byte.
+
+    The key request's script has single quotes of its own (``printf 'key=%s...'``, ``tr -d '\\r\\n'``), and so does
+    the delivery's (``printf '%s'``): the command's quoting has to carry them through.
+    """
+    commands = [PROTOCOL.key_request_command(), PROTOCOL.ciphertext_delivery_command(CIPHERTEXT)]
+    with monkeypatch.context() as patch:
+        patch.setattr(DeliveryProtocol, "_bash_command", staticmethod(lambda script: script))
+        scripts = [PROTOCOL.key_request_command(), PROTOCOL.ciphertext_delivery_command(CIPHERTEXT)]
+    assert "printf 'key=%s\\n" in scripts[0] and "tr -d '\\r\\n'" in scripts[0]
+    assert f"printf '%s' {base64.b64encode(CIPHERTEXT).decode()} |" in scripts[1]
+    return list(zip(commands, scripts))
 
 
 def _fields(stdout: str) -> dict:
@@ -152,6 +187,41 @@ def test_ciphertext_delivery_command_refuses_empty():
         PROTOCOL.ciphertext_delivery_command(b"")
 
 
+@NEEDS_DASH
+def test_commands_run_in_dash(instance):
+    """
+    Both commands work when the SSM agent's ``sh`` is dash, as on Ubuntu.
+
+    Regression test for #164: in 1.5.0 the key request failed on its first line, ``set: Illegal option -o pipefail``.
+    """
+    instance.shell = "dash"
+    key_request = instance.run(PROTOCOL.key_request_command())
+    assert key_request.exit_code == 0, key_request.stderr
+    assert list(_fields(key_request.stdout)) == list(protocol.REPLY_FIELDS)
+
+    ciphertext = os.urandom(256)
+    delivery = instance.run(PROTOCOL.ciphertext_delivery_command(ciphertext))
+    assert delivery.exit_code == 0, delivery.stderr
+    assert instance.ciphertext.read_bytes() == ciphertext
+
+
+@NEEDS_DASH
+def test_exit_codes_in_dash(instance):
+    """The commands' own exit codes reach the SSM agent when its ``sh`` is dash."""
+    instance.shell = "dash"
+    instance.delivery_dir.mkdir()
+    result = instance.run(PROTOCOL.ciphertext_delivery_command(os.urandom(256)))
+    assert result.exit_code == protocol.EXIT_NO_KEY, result.stderr
+
+    instance.marker.touch()
+    result = instance.run(PROTOCOL.key_request_command())
+    assert result.exit_code == protocol.EXIT_REGISTERED, result.stderr
+
+    instance.fs_type = "tmpfs"
+    result = instance.run(PROTOCOL.key_request_command())
+    assert result.exit_code == protocol.EXIT_UNSAFE_STORAGE, result.stderr
+
+
 def test_commands_wait_for_the_lock(instance):
     """A command doesn't touch the delivery while someone else (the receiver) holds the lock."""
     instance.delivery_dir.mkdir()
@@ -169,16 +239,44 @@ def test_commands_wait_for_the_lock(instance):
     assert instance.key.exists()
 
 
+def test_commands_hand_the_script_to_bash(monkeypatch):
+    """Each command is a single command for the SSM agent's sh, which hands bash the whole script, unchanged."""
+    for command, script in _commands_and_scripts(monkeypatch):
+        assert command.startswith(BASH_PREFIX + "'")
+        assert bash_script(command) == script
+
+
+@pytest.mark.parametrize("shell", ["sh", pytest.param("dash", marks=NEEDS_DASH)])
+def test_bash_gets_the_whole_script(tmp_path, monkeypatch, shell):
+    """
+    Run by the agent's sh, each command gives bash two arguments: ``-c`` and the script, byte for byte.
+
+    A stand-in for /bin/bash records its arguments: the command runs as it is, but for that one path.
+    """
+    fake_bash = tmp_path / "bash"
+    fake_bash.write_text('#!/bin/sh\nprintf \'%s\\n\' "$#" "$1" > "$ARGS"\nprintf \'%s\' "$2" > "$SCRIPT"\n')
+    fake_bash.chmod(0o755)
+    assert shlex.quote(str(fake_bash)) == str(fake_bash)
+    env = {"PATH": os.environ["PATH"], "ARGS": str(tmp_path / "args"), "SCRIPT": str(tmp_path / "script")}
+    for command, script in _commands_and_scripts(monkeypatch):
+        assert command.startswith(BASH_PREFIX)
+        script_sh = tmp_path / "_script.sh"
+        script_sh.write_text(f"exec {fake_bash} -c " + command[len(BASH_PREFIX) :], encoding="utf-8")
+        subprocess.run([shell, str(script_sh)], env=env, check=True, timeout=30)
+        assert (tmp_path / "args").read_text() == "2\n-c\n"
+        assert (tmp_path / "script").read_bytes() == script.encode()
+
+
 def test_commands_use_their_paths():
-    """The commands hold the protocol's paths, shell-quoted: the defaults, or the ones it was made with."""
+    """The scripts hold the protocol's paths, shell-quoted: the defaults, or the ones it was made with."""
     for command in (PROTOCOL.key_request_command(), PROTOCOL.ciphertext_delivery_command(b"x")):
-        assert f"delivery_dir={protocol.DELIVERY_DIR}\n" in command
-        assert f"exec 9>{protocol.LOCK_FILE}\n" in command
-    assert protocol.IMDS_URL in PROTOCOL.key_request_command()
+        assert f"delivery_dir={protocol.DELIVERY_DIR}\n" in bash_script(command)
+        assert f"exec 9>{protocol.LOCK_FILE}\n" in bash_script(command)
+    assert protocol.IMDS_URL in bash_script(PROTOCOL.key_request_command())
 
     other = DeliveryProtocol(delivery_dir="/tmp/with space", lock_file="/tmp/l.lock", imds_url="http://imds.test/x")
     for command in (other.key_request_command(), other.ciphertext_delivery_command(b"x")):
-        assert "delivery_dir='/tmp/with space'\n" in command
-        assert "exec 9>/tmp/l.lock\n" in command
+        assert "delivery_dir='/tmp/with space'\n" in bash_script(command)
+        assert "exec 9>/tmp/l.lock\n" in bash_script(command)
         assert protocol.DELIVERY_DIR not in command
-    assert "http://imds.test/x/api/token" in other.key_request_command()
+    assert "http://imds.test/x/api/token" in bash_script(other.key_request_command())

@@ -1,15 +1,19 @@
 """
 Fixtures for the registration token delivery tests.
 
-The protocol's commands run for real, in bash, against a delivery directory in the test's tmp_path. Stubs on PATH
-stand in for what needs root or an EC2 instance: ``mountpoint``, ``mount`` and ``stat -f`` (the ramfs) and ``curl``
-(IMDSv2, serving a document signed by a test signer). The receiver reads a fake mount table. Nothing here calls AWS.
+The protocol's commands run for real, as the SSM agent runs an ``AWS-RunShellScript`` command: written to
+``_script.sh``, which ``sh`` runs (dash on Ubuntu). They run against a delivery directory in the test's tmp_path.
+Stubs on PATH stand in for what needs root or an EC2 instance: ``mountpoint``, ``mount`` and ``stat -f`` (the ramfs)
+and ``curl`` (IMDSv2, serving a document signed by a test signer). The receiver reads a fake mount table. Nothing here
+calls AWS.
 """
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -51,6 +55,18 @@ esac
 }
 
 
+def bash_script(command: str) -> str:
+    """
+    The script a protocol command hands to bash.
+
+    :param command: ``exec /bin/bash -c`` and the script, quoted.
+    :return: The script, unquoted.
+    """
+    argv = shlex.split(command)
+    assert argv[:3] == ["exec", "/bin/bash", "-c"] and len(argv) == 4, command
+    return argv[3]
+
+
 @dataclass
 class CommandResult:
     """What a command returned."""
@@ -65,7 +81,8 @@ class FakeInstance:  # pylint: disable=too-many-instance-attributes
     """
     A new runner instance, simulated in a directory: its delivery directory, its IMDS and the commands' stubs.
 
-    ``run()`` runs a protocol command as the SSM agent would, after pointing its paths at the simulated instance.
+    ``run()`` runs a protocol command as the SSM agent would, after pointing its paths at the simulated instance: it
+    writes the command to ``_script.sh`` and runs that with ``shell``.
     """
 
     root: Path
@@ -75,8 +92,12 @@ class FakeInstance:  # pylint: disable=too-many-instance-attributes
     mounted: bool = True
     commands: List[str] = field(default_factory=list)
     env: Dict[str, str] = field(default_factory=dict)
+    #: What runs ``_script.sh``. The SSM agent runs it with ``sh``, from PATH: dash on Ubuntu.
+    shell: str = "sh"
 
     def __post_init__(self):
+        # run() puts the simulated paths where the production ones were, which may be inside a quoted script.
+        assert shlex.quote(str(self.root)) == str(self.root), f"{self.root} needs shell quoting"
         self.delivery_dir = self.root / "run" / "gha-registration"
         self.lock_file = self.root / "run" / "gha-registration.lock"
         self.delivery_dir.parent.mkdir(parents=True)
@@ -124,9 +145,13 @@ class FakeInstance:  # pylint: disable=too-many-instance-attributes
         )
 
     def run(self, command: str) -> CommandResult:
-        """Run a protocol command (with the production paths) on this simulated instance."""
+        """
+        Run a protocol command (with the production paths) on this simulated instance, as the SSM agent runs an
+        ``AWS-RunShellScript`` command: written to ``_script.sh``, which ``shell`` runs.
+        """
         self.commands.append(command)
         # The lock file's path starts with the delivery directory's, and so does the replacement: one pass each.
+        # The paths may be inside a quoted script: the simulated ones need no quoting, so they fit there too.
         localized = (
             command.replace(protocol.LOCK_FILE, "@LOCK_FILE@")
             .replace(protocol.DELIVERY_DIR, "@DELIVERY_DIR@")
@@ -134,7 +159,8 @@ class FakeInstance:  # pylint: disable=too-many-instance-attributes
             .replace("@DELIVERY_DIR@", str(self.delivery_dir))
             .replace(protocol.IMDS_URL, TEST_IMDS_URL)
         )
-        assert localized.count(protocol.DELIVERY_DIR) == localized.count(f"{self.root}{protocol.DELIVERY_DIR}")
+        # Every production path in the command now points at the simulated instance, and there was one to point.
+        assert localized.count(protocol.DELIVERY_DIR) == localized.count(f"{self.root}{protocol.DELIVERY_DIR}") > 0
         env = {
             "PATH": f"{self.bin}:{os.environ['PATH']}",
             "FAKE_LOG": str(self.log),
@@ -144,8 +170,17 @@ class FakeInstance:  # pylint: disable=too-many-instance-attributes
             "FAKE_RSA2048": str(self.root / "rsa2048"),
             **self.env,
         }
+        # The agent's per-command directory: <orchestration>/<command id>/awsrunShellScript/0.awsrunShellScript.
+        script = Path(tempfile.mkdtemp(prefix="ssm-", dir=self.root)) / "_script.sh"
+        script.write_text(localized, encoding="utf-8")
         completed = subprocess.run(
-            ["bash", "-c", localized], env=env, capture_output=True, text=True, timeout=60, check=False
+            [self.shell, str(script)],
+            env=env,
+            cwd=script.parent,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
         )
         return CommandResult(completed.returncode, completed.stdout, completed.stderr)
 

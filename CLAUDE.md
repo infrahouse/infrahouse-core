@@ -66,11 +66,12 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   App JWT with a `JWTSigner`, either `KMSSigner` (`kms:Sign`, the key stays in KMS) or `PEMSecretSigner` (PEM in
   Secrets Manager). `get_tmp_token()` is the PEM-signed source behind the original signature
 - `registration_token_delivery/` - Runner registration token delivery over SSM (SEC-46 slice 3). `protocol.py`
-  holds the paths and the exit codes, and `DeliveryProtocol` builds the two shell commands the sender runs on the
-  instance; `sender.py`'s `RegistrationTokenSender` is the registration Lambda's half (verify the identity document
-  and the key, check the lifecycle state, encrypt with RSA-OAEP to the verified key only); `receiver.py`'s
-  `RegistrationTokenReceiver` is the instance's half (ramfs check via `MountTable`, lock, decrypt, delete the key and
-  ciphertext, marker)
+  holds the paths and the exit codes, and `DeliveryProtocol` builds the two commands the sender runs on the instance.
+  The SSM agent runs `AWS-RunShellScript` with `sh` (dash on Ubuntu) and the scripts are bash, so each command is
+  `exec /bin/bash -c '<script>'`; the tests run them the agent's way, with `sh` and with dash. `sender.py`'s
+  `RegistrationTokenSender` is the registration Lambda's half (verify the identity document and the key, check the
+  lifecycle state, encrypt with RSA-OAEP to the verified key only); `receiver.py`'s `RegistrationTokenReceiver` is
+  the instance's half (ramfs check via `MountTable`, lock, decrypt, delete the key and ciphertext, marker)
 - `logging.py` - Logging setup with stdout/stderr splitting by log level
 - `timeout.py` - Timeout context manager
 - `fs.py` - Filesystem utilities
