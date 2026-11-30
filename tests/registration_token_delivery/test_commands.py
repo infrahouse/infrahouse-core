@@ -5,8 +5,10 @@ Tests for the protocol's two commands, run as the SSM agent runs them, on a simu
 import base64
 import fcntl
 import os
+import shlex
 import shutil
 import stat
+import subprocess
 import threading
 import time
 
@@ -32,6 +34,28 @@ NEEDS_DASH = pytest.mark.skipif(
 
 # The production paths: FakeInstance.run() points them at the simulated instance.
 PROTOCOL = DeliveryProtocol()
+
+
+# A ciphertext whose base64 has both "+" and "/".
+CIPHERTEXT = bytes(range(256))
+# What every command starts with: what the SSM agent's sh runs.
+BASH_PREFIX = "exec /bin/bash -c "
+
+
+def _commands_and_scripts(monkeypatch) -> list:
+    """
+    Both commands, each with the script its template makes: what the command must hand to bash, byte for byte.
+
+    The key request's script has single quotes of its own (``printf 'key=%s...'``, ``tr -d '\\r\\n'``), and so does
+    the delivery's (``printf '%s'``): the command's quoting has to carry them through.
+    """
+    commands = [PROTOCOL.key_request_command(), PROTOCOL.ciphertext_delivery_command(CIPHERTEXT)]
+    with monkeypatch.context() as patch:
+        patch.setattr(DeliveryProtocol, "_bash_command", staticmethod(lambda script: script))
+        scripts = [PROTOCOL.key_request_command(), PROTOCOL.ciphertext_delivery_command(CIPHERTEXT)]
+    assert "printf 'key=%s\\n" in scripts[0] and "tr -d '\\r\\n'" in scripts[0]
+    assert f"printf '%s' {base64.b64encode(CIPHERTEXT).decode()} |" in scripts[1]
+    return list(zip(commands, scripts))
 
 
 def _fields(stdout: str) -> dict:
@@ -215,11 +239,32 @@ def test_commands_wait_for_the_lock(instance):
     assert instance.key.exists()
 
 
-def test_commands_hand_the_script_to_bash():
-    """Each command is a single command for the SSM agent's sh, which runs the bash script in bash."""
-    for command in (PROTOCOL.key_request_command(), PROTOCOL.ciphertext_delivery_command(b"x")):
-        assert command.startswith("exec /bin/bash -c '")
-        assert bash_script(command).startswith("set -euo pipefail\n")
+def test_commands_hand_the_script_to_bash(monkeypatch):
+    """Each command is a single command for the SSM agent's sh, which hands bash the whole script, unchanged."""
+    for command, script in _commands_and_scripts(monkeypatch):
+        assert command.startswith(BASH_PREFIX + "'")
+        assert bash_script(command) == script
+
+
+@pytest.mark.parametrize("shell", ["sh", pytest.param("dash", marks=NEEDS_DASH)])
+def test_bash_gets_the_whole_script(tmp_path, monkeypatch, shell):
+    """
+    Run by the agent's sh, each command gives bash two arguments: ``-c`` and the script, byte for byte.
+
+    A stand-in for /bin/bash records its arguments: the command runs as it is, but for that one path.
+    """
+    fake_bash = tmp_path / "bash"
+    fake_bash.write_text('#!/bin/sh\nprintf \'%s\\n\' "$#" "$1" > "$ARGS"\nprintf \'%s\' "$2" > "$SCRIPT"\n')
+    fake_bash.chmod(0o755)
+    assert shlex.quote(str(fake_bash)) == str(fake_bash)
+    env = {"PATH": os.environ["PATH"], "ARGS": str(tmp_path / "args"), "SCRIPT": str(tmp_path / "script")}
+    for command, script in _commands_and_scripts(monkeypatch):
+        assert command.startswith(BASH_PREFIX)
+        script_sh = tmp_path / "_script.sh"
+        script_sh.write_text(f"exec {fake_bash} -c " + command[len(BASH_PREFIX) :], encoding="utf-8")
+        subprocess.run([shell, str(script_sh)], env=env, check=True, timeout=30)
+        assert (tmp_path / "args").read_text() == "2\n-c\n"
+        assert (tmp_path / "script").read_bytes() == script.encode()
 
 
 def test_commands_use_their_paths():
