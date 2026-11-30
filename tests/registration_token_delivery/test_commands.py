@@ -1,10 +1,11 @@
 """
-Tests for the protocol's two commands, run in bash on a simulated instance (see conftest.py).
+Tests for the protocol's two commands, run as the SSM agent runs them, on a simulated instance (see conftest.py).
 """
 
 import base64
 import fcntl
 import os
+import shutil
 import stat
 import threading
 import time
@@ -18,6 +19,12 @@ from infrahouse_core.registration_token_delivery.protocol import DeliveryProtoco
 from tests.registration_token_delivery.conftest import IMDS_TOKEN, NEEDS_SHELL
 
 pytestmark = NEEDS_SHELL
+
+NEEDS_DASH = pytest.mark.skipif(
+    shutil.which("dash") is None,
+    reason="dash isn't installed. It is /bin/sh on Ubuntu, where the SSM agent runs the commands with sh; "
+    "a /bin/sh that is bash runs bash-only syntax, so it can't stand in for dash.",
+)
 
 # The production paths: FakeInstance.run() points them at the simulated instance.
 PROTOCOL = DeliveryProtocol()
@@ -150,6 +157,41 @@ def test_ciphertext_delivery_command_holds_only_base64():
 def test_ciphertext_delivery_command_refuses_empty():
     with pytest.raises(ValueError):
         PROTOCOL.ciphertext_delivery_command(b"")
+
+
+@NEEDS_DASH
+def test_commands_run_in_dash(instance):
+    """
+    Both commands work when the SSM agent's ``sh`` is dash, as on Ubuntu.
+
+    Regression test for #164: in 1.5.0 the key request failed on its first line, ``set: Illegal option -o pipefail``.
+    """
+    instance.shell = "dash"
+    key_request = instance.run(PROTOCOL.key_request_command())
+    assert key_request.exit_code == 0, key_request.stderr
+    assert list(_fields(key_request.stdout)) == list(protocol.REPLY_FIELDS)
+
+    ciphertext = os.urandom(256)
+    delivery = instance.run(PROTOCOL.ciphertext_delivery_command(ciphertext))
+    assert delivery.exit_code == 0, delivery.stderr
+    assert instance.ciphertext.read_bytes() == ciphertext
+
+
+@NEEDS_DASH
+def test_exit_codes_in_dash(instance):
+    """The commands' own exit codes reach the SSM agent when its ``sh`` is dash."""
+    instance.shell = "dash"
+    instance.delivery_dir.mkdir()
+    result = instance.run(PROTOCOL.ciphertext_delivery_command(os.urandom(256)))
+    assert result.exit_code == protocol.EXIT_NO_KEY, result.stderr
+
+    instance.marker.touch()
+    result = instance.run(PROTOCOL.key_request_command())
+    assert result.exit_code == protocol.EXIT_REGISTERED, result.stderr
+
+    instance.fs_type = "tmpfs"
+    result = instance.run(PROTOCOL.key_request_command())
+    assert result.exit_code == protocol.EXIT_UNSAFE_STORAGE, result.stderr
 
 
 def test_commands_wait_for_the_lock(instance):
