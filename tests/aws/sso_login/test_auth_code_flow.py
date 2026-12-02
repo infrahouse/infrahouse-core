@@ -163,7 +163,8 @@ def test_browser_gets_success_page(aws_config, oidc, browser):
     browser.join()
     [(status, body)] = browser.responses
     assert status == 200
-    assert "close this window" in body.lower()
+    assert "Signed in to AWS" in body
+    assert "You can close this tab and go back to the terminal." in body
 
 
 def test_url_printed_to_stderr_not_stdout(aws_config, oidc, browser, capfd):
