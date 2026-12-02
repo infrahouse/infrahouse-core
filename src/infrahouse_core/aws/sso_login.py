@@ -131,7 +131,8 @@ def aws_sso_login(
     :type aws_config: AWSConfig
     :param profile_name: AWS profile to log in with. It must have an ``sso_session``.
     :type profile_name: str
-    :param region: Region for the returned session. Defaults to the profile's region.
+    :param region: Region for the returned session. If None, botocore resolves it as for any session:
+        ``AWS_DEFAULT_REGION``, then the profile's ``region``.
     :type region: str
     :param use_device_code: Use the device flow even if a local browser could finish the PKCE flow, e.g. to
         approve on another device.
@@ -161,7 +162,9 @@ def aws_sso_login(
         cache_dir,
         token["expiresAt"].strftime(_UTC_FORMAT),
     )
-    return Session(profile_name=profile_name, region_name=region or aws_config.get_region(profile_name))
+    # botocore resolves a region of None as for any session, AWS_DEFAULT_REGION before the profile's region, so the
+    # session has the same region as one that get_aws_session() builds from a cached token.
+    return Session(profile_name=profile_name, region_name=region)
 
 
 def _log_in(login: _Login, use_device_code: bool) -> dict:
