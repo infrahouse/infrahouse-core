@@ -38,11 +38,11 @@ def test_exists_true():
         mock_client.describe_load_balancers.assert_called_once_with(LoadBalancerArns=[LB_ARN])
 
 
-def test_exists_not_found():
+def test_exists_not_found(elbv2_error):
     """exists returns False when LoadBalancerNotFoundException is raised."""
     lb = ELBLoadBalancer(LB_ARN, region="us-east-1")
     mock_client = mock.MagicMock()
-    mock_client.describe_load_balancers.side_effect = _make_client_error("LoadBalancerNotFoundException")
+    mock_client.describe_load_balancers.side_effect = elbv2_error("LoadBalancerNotFoundException")
 
     with mock.patch.object(ELBLoadBalancer, "_client", new_callable=mock.PropertyMock, return_value=mock_client):
         assert lb.exists is False
@@ -74,11 +74,11 @@ def test_delete():
     mock_client.delete_load_balancer.assert_called_once_with(LoadBalancerArn=LB_ARN)
 
 
-def test_delete_not_found():
+def test_delete_not_found(elbv2_error):
     """delete() on a non-existent load balancer is a no-op."""
     lb = ELBLoadBalancer(LB_ARN, region="us-east-1")
     mock_client = mock.MagicMock()
-    mock_client.delete_load_balancer.side_effect = _make_client_error("LoadBalancerNotFoundException")
+    mock_client.delete_load_balancer.side_effect = elbv2_error("LoadBalancerNotFoundException")
 
     with mock.patch.object(ELBLoadBalancer, "_client", new_callable=mock.PropertyMock, return_value=mock_client):
         lb.delete()  # Should not raise

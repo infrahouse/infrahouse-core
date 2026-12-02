@@ -39,7 +39,8 @@ class ELBLoadBalancer(AWSResource):
     def exists(self) -> bool:
         """Return ``True`` if the load balancer exists.
 
-        Returns ``False`` if the API raises ``LoadBalancerNotFoundException``.
+        Returns ``False`` if the API raises ``LoadBalancerNotFoundException``
+        (error code ``LoadBalancerNotFound``).
         """
         try:
             self._client.describe_load_balancers(
@@ -47,7 +48,7 @@ class ELBLoadBalancer(AWSResource):
             )
             return True
         except ClientError as err:
-            if err.response["Error"]["Code"] == "LoadBalancerNotFoundException":
+            if err.response["Error"]["Code"] == "LoadBalancerNotFound":
                 return False
             raise
 
@@ -62,7 +63,7 @@ class ELBLoadBalancer(AWSResource):
             self._client.delete_load_balancer(LoadBalancerArn=self._resource_id)
             LOG.info("Deleted load balancer %s", self._resource_id)
         except ClientError as err:
-            if err.response["Error"]["Code"] == "LoadBalancerNotFoundException":
+            if err.response["Error"]["Code"] == "LoadBalancerNotFound":
                 LOG.info("Load balancer %s does not exist.", self._resource_id)
             else:
                 raise

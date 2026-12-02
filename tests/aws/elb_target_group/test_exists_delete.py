@@ -38,11 +38,11 @@ def test_exists_true():
         mock_client.describe_target_groups.assert_called_once_with(TargetGroupArns=[TG_ARN])
 
 
-def test_exists_not_found():
+def test_exists_not_found(elbv2_error):
     """exists returns False when TargetGroupNotFoundException is raised."""
     tg = ELBTargetGroup(TG_ARN, region="us-east-1")
     mock_client = mock.MagicMock()
-    mock_client.describe_target_groups.side_effect = _make_client_error("TargetGroupNotFoundException")
+    mock_client.describe_target_groups.side_effect = elbv2_error("TargetGroupNotFoundException")
 
     with mock.patch.object(ELBTargetGroup, "_client", new_callable=mock.PropertyMock, return_value=mock_client):
         assert tg.exists is False
@@ -74,11 +74,11 @@ def test_delete():
     mock_client.delete_target_group.assert_called_once_with(TargetGroupArn=TG_ARN)
 
 
-def test_delete_not_found():
+def test_delete_not_found(elbv2_error):
     """delete() on a non-existent target group is a no-op."""
     tg = ELBTargetGroup(TG_ARN, region="us-east-1")
     mock_client = mock.MagicMock()
-    mock_client.delete_target_group.side_effect = _make_client_error("TargetGroupNotFoundException")
+    mock_client.delete_target_group.side_effect = elbv2_error("TargetGroupNotFoundException")
 
     with mock.patch.object(ELBTargetGroup, "_client", new_callable=mock.PropertyMock, return_value=mock_client):
         tg.delete()  # Should not raise

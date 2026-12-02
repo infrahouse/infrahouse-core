@@ -38,13 +38,14 @@ class SNSTopic(AWSResource):
     def exists(self) -> bool:
         """Return ``True`` if the topic exists.
 
-        Returns ``False`` if the API raises ``NotFoundException``.
+        Returns ``False`` if the API raises ``NotFoundException``
+        (error code ``NotFound``).
         """
         try:
             self._client.get_topic_attributes(TopicArn=self._resource_id)
             return True
         except ClientError as err:
-            if err.response["Error"]["Code"] == "NotFoundException":
+            if err.response["Error"]["Code"] == "NotFound":
                 return False
             raise
 
