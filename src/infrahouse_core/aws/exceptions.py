@@ -45,6 +45,14 @@ class IHSecretNotFound(IHSecretsManagerException):
     """Requested secret doesn't exist"""
 
 
+class IHEFSException(IHAWSException):
+    """EFS related InfraHouse exception"""
+
+
+class IHEFSMountTargetsTimeout(IHEFSException):
+    """An EFS file system's mount targets didn't go away in the allotted time"""
+
+
 class IHInstanceIdentityException(IHAWSException):
     """Instance identity document related InfraHouse exception"""
 

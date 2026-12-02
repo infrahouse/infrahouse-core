@@ -57,6 +57,11 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   document's RSA-2048 PKCS#7 signature against AWS's certificate for the region, from `InstanceIdentityCertificates`
   (`instance_identity_certificates.pem`, package data; a region not in it, or an expired certificate, fails closed)
 - `dynamodb.py` - DynamoDB table wrapper with distributed lock support
+- `efs_file_system.py` - `EFSFileSystem(file_system_id)`, the ID from a `file-system/fs-...` ARN. `delete()` goes in
+  the order EFS requires: access points, then mount targets, then a poll (module-level `monotonic` / `sleep`, patched
+  in tests) until no mount target is left, raising `IHEFSMountTargetsTimeout` with the ones still there, then the file
+  system. `mount_targets` lists `EFSMountTarget`s with their network interface IDs, which hold security groups.
+  `exists` is `False` for `deleting` / `deleted`, `True` for `error`
 - `elb_load_balancer.py` / `elb_target_group.py` / `elb_listener.py` / `elb_listener_rule.py` - ELBv2 resources
   (`ELBLoadBalancer`, `ELBTargetGroup`, `ELBListener`, `ELBListenerRule`), each identified by its full ARN.
   A listener's default rule can't be deleted on its own, so `ELBListenerRule.delete()` logs that and does nothing;
