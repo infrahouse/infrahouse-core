@@ -246,6 +246,53 @@ class IHECRImageNotFound(IHECRException):
         return self.__class__, (self.repository_name, self.image_id, self.failure_code)
 
 
+class IHCognitoException(IHAWSException):
+    """Cognito user pools (``cognito-idp``) related InfraHouse exception"""
+
+
+class IHCognitoUserPoolNotFound(IHCognitoException, _NotFoundClientError):
+    """Cognito doesn't know the user pool.
+
+    ``DescribeUserPool`` says so with ``ResourceNotFoundException``. This is that ``ClientError``, chained to it:
+    ``response["Error"]["Code"]`` is ``ResourceNotFoundException`` and the operation name is kept, so callers that
+    already handle that error keep working.
+
+    :param user_pool_id: ID of the user pool, e.g. ``us-east-1_CWbduwxZL``.
+    :param error: The ``ResourceNotFoundException`` error Cognito returned.
+    """
+
+    def __init__(self, user_pool_id: str, error: ClientError):
+        super().__init__(f"Cognito user pool {user_pool_id} doesn't exist in this account and region.", error)
+        self.user_pool_id = user_pool_id
+
+    def __reduce__(self) -> Tuple[Callable[..., IHCognitoUserPoolNotFound], tuple]:
+        """Pickle as this class, not as the plain ``ClientError`` that ``ClientError.__reduce__`` gives."""
+        return self.__class__, (self.user_pool_id, self.original_error)
+
+
+class IHCognitoUserPoolDeletionProtected(IHCognitoException):
+    """The Cognito user pool can't be deleted: its deletion protection is active.
+
+    ``DeleteUserPool`` fails with ``InvalidParameterException`` for such a pool. Deactivating the protection takes
+    ``UpdateUserPool``, which resets every setting the request doesn't pass, so that is the caller's decision.
+
+    :param user_pool_id: ID of the user pool.
+    """
+
+    def __init__(self, user_pool_id: str):
+        self.message = (
+            f"Cognito user pool {user_pool_id} has deletion protection active, so it can't be deleted. "
+            "Deactivate it with UpdateUserPool (DeletionProtection=INACTIVE, passing every setting to keep: "
+            "UpdateUserPool resets the ones it isn't given), then delete the pool."
+        )
+        super().__init__(self.message)
+        self.user_pool_id = user_pool_id
+
+    def __reduce__(self) -> Tuple[Callable[..., IHCognitoUserPoolDeletionProtected], tuple]:
+        """Pickle with the user pool ID, which the constructor takes, not the message."""
+        return self.__class__, (self.user_pool_id,)
+
+
 class IHDynamoDBException(IHAWSException):
     """DynamoDB related InfraHouse exception"""
 
