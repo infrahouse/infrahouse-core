@@ -6,7 +6,16 @@ The module exceptions are inherited from the upper module exceptions.
 
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Callable, Sequence, Tuple
+
+from botocore.exceptions import ClientError
+
 from infrahouse_core.exceptions import IHCoreException
+
+if TYPE_CHECKING:  # pragma: no cover
+    from infrahouse_core.aws.security_group import NetworkInterface
 
 
 class IHAWSException(IHCoreException):
@@ -51,6 +60,84 @@ class IHEFSException(IHAWSException):
 
 class IHEFSMountTargetsTimeout(IHEFSException):
     """An EFS file system's mount targets didn't go away in the allotted time"""
+
+
+class IHSecurityGroupException(IHAWSException):
+    """Security group related InfraHouse exception"""
+
+
+class IHSecurityGroupInUse(IHSecurityGroupException, ClientError):
+    """A security group can't be deleted because something still uses it.
+
+    Raised instead of the ``DependencyViolation`` ``ClientError`` that ``delete_security_group`` returned,
+    and chained to it. It still is that ``ClientError``: ``response["Error"]["Code"]`` is
+    ``DependencyViolation`` and ``operation_name`` is the original one, so callers that catch
+    ``ClientError`` keep working. ``response["Error"]["Message"]`` is :attr:`message`, which names what
+    holds the group, in place of AWS's "resource ... has a dependent object".
+
+    :param message: What holds the group, for people.
+    :param error: The ``DependencyViolation`` error ``delete_security_group`` raised.
+    :param group_id: ID of the security group.
+    :param network_interfaces: The network interfaces in the group when the delete failed.
+    :param referencing_group_ids: IDs of the other security groups whose rules reference the group.
+    :param removed_network_interface_ids: IDs of the orphaned Lambda network interfaces the failed
+        ``delete()`` removed before its last try. EC2 can take a moment to release the group after they
+        go, so when this isn't empty, deleting the group again shortly may succeed.
+    """
+
+    def __init__(  # pylint: disable=too-many-arguments
+        self,
+        message: str,
+        error: ClientError,
+        *,
+        group_id: str,
+        network_interfaces: Sequence[NetworkInterface] = (),
+        referencing_group_ids: Sequence[str] = (),
+        removed_network_interface_ids: Sequence[str] = (),
+    ):
+        response = dict(error.response)
+        response["Error"] = {**error.response.get("Error", {}), "Message": message}
+        super().__init__(response, error.operation_name)
+        self.message = message
+        self.original_error = error
+        self.group_id = group_id
+        self.network_interfaces = tuple(network_interfaces)
+        self.referencing_group_ids = tuple(referencing_group_ids)
+        self.removed_network_interface_ids = tuple(removed_network_interface_ids)
+
+    def __reduce__(self) -> Tuple[Callable[..., IHSecurityGroupInUse], tuple]:
+        """Pickle as this class, not as the plain ``ClientError`` that ``ClientError.__reduce__`` gives."""
+        return (
+            self._unpickle,
+            (
+                self.message,
+                self.original_error,
+                self.group_id,
+                self.network_interfaces,
+                self.referencing_group_ids,
+                self.removed_network_interface_ids,
+            ),
+        )
+
+    @classmethod
+    def _unpickle(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        cls,
+        message: str,
+        error: ClientError,
+        group_id: str,
+        network_interfaces: Sequence[NetworkInterface],
+        referencing_group_ids: Sequence[str],
+        removed_network_interface_ids: Sequence[str],
+    ) -> IHSecurityGroupInUse:
+        """Rebuild a pickled instance: the constructor takes the group's details as keyword arguments."""
+        return cls(
+            message,
+            error,
+            group_id=group_id,
+            network_interfaces=network_interfaces,
+            referencing_group_ids=referencing_group_ids,
+            removed_network_interface_ids=removed_network_interface_ids,
+        )
 
 
 class IHInstanceIdentityException(IHAWSException):
