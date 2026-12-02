@@ -32,11 +32,11 @@ def test_exists_true():
         mock_client.get_topic_attributes.assert_called_once_with(TopicArn=TOPIC_ARN)
 
 
-def test_exists_not_found():
+def test_exists_not_found(aws_error):
     """exists returns False when NotFoundException is raised."""
     topic = SNSTopic(TOPIC_ARN, region="us-east-1")
     mock_client = mock.MagicMock()
-    mock_client.get_topic_attributes.side_effect = _make_client_error("NotFoundException")
+    mock_client.get_topic_attributes.side_effect = aws_error("sns", "NotFoundException")
 
     with mock.patch.object(SNSTopic, "_client", new_callable=mock.PropertyMock, return_value=mock_client):
         assert topic.exists is False
