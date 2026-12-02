@@ -143,10 +143,10 @@ Route53 DNS Management
 
     zone = Zone(zone_name="example.com")
 
-    # Add an A record
+    # Add an A record; adding a second IP makes it round-robin, adding an IP it holds keeps one copy
     zone.add_record("myhost", "10.0.0.1", ttl=300)
 
-    # Delete an A record
+    # Remove the IP from the A record; the record is deleted when no IP is left
     zone.delete_record("myhost", "10.0.0.1")
 
 Secrets Manager
