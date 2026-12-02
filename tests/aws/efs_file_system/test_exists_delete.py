@@ -290,6 +290,22 @@ def test_delete_ignores_deleted_mount_targets(clock):
     assert not clock.sleeps
 
 
+def test_delete_wait_ends_on_deleted_mount_targets(clock):
+    """A poll that still lists a mount target, but as deleted, ends the wait: delete() doesn't stall on it."""
+    efs = FakeEFS(
+        mount_target_listings=[
+            [{"MountTargets": [_mount_target("fsmt-a")]}],
+            [{"MountTargets": [_mount_target("fsmt-a", state="deleted")]}],
+        ]
+    )
+    with efs.patch():
+        EFSFileSystem(FILE_SYSTEM_ID).delete()
+
+    assert efs.delete_calls() == ["delete_mount_target fsmt-a", f"delete_file_system {FILE_SYSTEM_ID}"]
+    assert efs.mount_target_paginations == 2
+    assert not clock.sleeps
+
+
 def test_delete_access_point_not_found(aws_error, clock):
     """An access point deleted meanwhile (AccessPointNotFound) doesn't stop delete()."""
     efs = FakeEFS(access_point_pages=[{"AccessPoints": [{"AccessPointId": "fsap-1"}, {"AccessPointId": "fsap-2"}]}])
