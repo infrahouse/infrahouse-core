@@ -591,6 +591,7 @@ from infrahouse_core.aws.lambda_function import LambdaFunction  # noqa: E402
 from infrahouse_core.aws.nat_gateway import NATGateway  # noqa: E402
 from infrahouse_core.aws.opensearch_domain import OpenSearchDomain  # noqa: E402
 from infrahouse_core.aws.rds_cluster import RDSCluster  # noqa: E402
+from infrahouse_core.aws.rds_db_subnet_group import RDSDBSubnetGroup  # noqa: E402
 from infrahouse_core.aws.rds_instance import RDSInstance  # noqa: E402
 from infrahouse_core.aws.route53.zone import Zone  # noqa: E402
 from infrahouse_core.aws.route_table import RouteTable  # noqa: E402
@@ -643,6 +644,7 @@ __all__ = [
     "NATGateway",
     "OpenSearchDomain",
     "RDSCluster",
+    "RDSDBSubnetGroup",
     "RDSInstance",
     "RouteTable",
     "S3Bucket",
