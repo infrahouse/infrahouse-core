@@ -72,7 +72,10 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   still is that `ClientError` (code `DependencyViolation`, `Message` replaced by the clearer one), chained to it.
   `delete(remove_orphaned_lambda_enis=True)` then deletes the interfaces deleted Lambda functions left behind
   (`available`, no attachment, description `AWS Lambda VPC ENI...`) and tries once more; `in-use` interfaces are
-  never touched. EC2 doesn't model its error codes in botocore: its codes come from the EC2 API reference
+  never touched. EC2 is eventually consistent, so that try can still fail: the error then names the interfaces
+  removed (`removed_network_interface_ids`); waiting and trying again is the caller's. A lookup that fails
+  (`ClientError` or `BotoCoreError`) is named in the message, never raised in place of the in-use error.
+  EC2 doesn't model its error codes in botocore: its codes come from the EC2 API reference
 - `route53/zone.py` - Route53 zone and DNS record management
 - `config.py` - AWS config file parsing
 

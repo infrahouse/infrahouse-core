@@ -8,7 +8,7 @@ The module exceptions are inherited from the upper module exceptions.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Callable, Sequence, Tuple
 
 from botocore.exceptions import ClientError
 
@@ -80,6 +80,9 @@ class IHSecurityGroupInUse(IHSecurityGroupException, ClientError):
     :param group_id: ID of the security group.
     :param network_interfaces: The network interfaces in the group when the delete failed.
     :param referencing_group_ids: IDs of the other security groups whose rules reference the group.
+    :param removed_network_interface_ids: IDs of the orphaned Lambda network interfaces the failed
+        ``delete()`` removed before its last try. EC2 can take a moment to release the group after they
+        go, so when this isn't empty, deleting the group again shortly may succeed.
     """
 
     def __init__(  # pylint: disable=too-many-arguments
@@ -90,6 +93,7 @@ class IHSecurityGroupInUse(IHSecurityGroupException, ClientError):
         group_id: str,
         network_interfaces: Sequence[NetworkInterface] = (),
         referencing_group_ids: Sequence[str] = (),
+        removed_network_interface_ids: Sequence[str] = (),
     ):
         response = dict(error.response)
         response["Error"] = {**error.response.get("Error", {}), "Message": message}
@@ -99,8 +103,9 @@ class IHSecurityGroupInUse(IHSecurityGroupException, ClientError):
         self.group_id = group_id
         self.network_interfaces = tuple(network_interfaces)
         self.referencing_group_ids = tuple(referencing_group_ids)
+        self.removed_network_interface_ids = tuple(removed_network_interface_ids)
 
-    def __reduce__(self):
+    def __reduce__(self) -> Tuple[Callable[..., IHSecurityGroupInUse], tuple]:
         """Pickle as this class, not as the plain ``ClientError`` that ``ClientError.__reduce__`` gives."""
         return (
             self._unpickle,
@@ -110,6 +115,7 @@ class IHSecurityGroupInUse(IHSecurityGroupException, ClientError):
                 self.group_id,
                 self.network_interfaces,
                 self.referencing_group_ids,
+                self.removed_network_interface_ids,
             ),
         )
 
@@ -121,6 +127,7 @@ class IHSecurityGroupInUse(IHSecurityGroupException, ClientError):
         group_id: str,
         network_interfaces: Sequence[NetworkInterface],
         referencing_group_ids: Sequence[str],
+        removed_network_interface_ids: Sequence[str],
     ) -> IHSecurityGroupInUse:
         """Rebuild a pickled instance: the constructor takes the group's details as keyword arguments."""
         return cls(
@@ -129,6 +136,7 @@ class IHSecurityGroupInUse(IHSecurityGroupException, ClientError):
             group_id=group_id,
             network_interfaces=network_interfaces,
             referencing_group_ids=referencing_group_ids,
+            removed_network_interface_ids=removed_network_interface_ids,
         )
 
 

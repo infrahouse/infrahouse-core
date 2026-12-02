@@ -15,10 +15,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from logging import getLogger
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from infrahouse_core.aws.base import AWSResource
 from infrahouse_core.aws.exceptions import IHSecurityGroupInUse
@@ -196,6 +196,11 @@ class SecurityGroup(AWSResource):
         are never touched: they belong to a live instance, or to a Lambda function AWS hasn't released
         them for yet, and are the caller's to wait for.
 
+        EC2 is eventually consistent: right after the interfaces go, the retry can still fail. The error
+        then names the interfaces this call removed, in its message and in
+        ``removed_network_interface_ids``, and a later ``delete()`` can succeed. ``delete()`` doesn't wait
+        or retry more than once; that is the caller's choice.
+
         :param remove_orphaned_lambda_enis: Delete the Lambda leftovers that keep the group in use.
         :raises IHSecurityGroupInUse: If the group is still in use. It is the ``DependencyViolation``
             ``ClientError``, with a message that names what holds the group.
@@ -207,14 +212,15 @@ class SecurityGroup(AWSResource):
         except ClientError as err:
             if err.response["Error"]["Code"] != "DependencyViolation":
                 raise
-            if not remove_orphaned_lambda_enis or not self._remove_orphaned_lambda_interfaces():
+            removed = self._remove_orphaned_lambda_interfaces() if remove_orphaned_lambda_enis else []
+            if not removed:
                 raise self._in_use_error(err) from err
             LOG.info("Trying again to delete Security Group %s.", self._resource_id)
             try:
                 self._delete_group()
             except ClientError as retry_err:
                 if retry_err.response["Error"]["Code"] == "DependencyViolation":
-                    raise self._in_use_error(retry_err) from retry_err
+                    raise self._in_use_error(retry_err, removed_interface_ids=removed) from retry_err
                 raise
 
     # --- Private methods ---
@@ -238,22 +244,26 @@ class SecurityGroup(AWSResource):
             else:
                 raise
 
-    def _in_use_error(self, error: ClientError) -> IHSecurityGroupInUse:
+    def _in_use_error(self, error: ClientError, removed_interface_ids: Sequence[str] = ()) -> IHSecurityGroupInUse:
         """Build the error for a group still in use, naming what holds it.
 
-        The lookups only explain ``error``: if one fails, the message says so and the in-use error is
-        still the one raised, not the lookup's error.
+        The lookups only explain ``error``: if one fails, with an AWS error or a botocore one such as a
+        connection error, the message says so and the in-use error is still the one raised, not the
+        lookup's error.
+
+        :param error: The ``DependencyViolation`` error.
+        :param removed_interface_ids: Orphaned Lambda interfaces this call removed before ``error``.
         """
         interfaces: List[NetworkInterface] = []
         group_ids: List[str] = []
         group_id = self._resource_id
         try:
             interfaces = self.network_interfaces
-        except ClientError as err:
+        except (BotoCoreError, ClientError) as err:
             LOG.warning("Couldn't list the network interfaces of Security Group %s: %s", group_id, err)
             parts = [
                 f"Security group {group_id} has a dependent object.",
-                f"Couldn't list its network interfaces: {err.response['Error'].get('Code', 'Unknown')}.",
+                f"Couldn't list its network interfaces: {self._reason(err)}.",
             ]
             interfaces_listed = False
         else:
@@ -268,40 +278,51 @@ class SecurityGroup(AWSResource):
                 parts = [f"Security group {group_id} has a dependent object, but no network interface is in it."]
         try:
             group_ids = self.referencing_group_ids
-        except ClientError as err:
+        except (BotoCoreError, ClientError) as err:
             LOG.warning("Couldn't list the security groups that reference %s: %s", group_id, err)
-            parts.append(
-                "Couldn't list the security groups that reference it: "
-                f"{err.response['Error'].get('Code', 'Unknown')}."
-            )
+            parts.append(f"Couldn't list the security groups that reference it: {self._reason(err)}.")
         else:
             if group_ids:
                 parts.append(
                     f"Rules in {self._count(len(group_ids), 'security group')} reference it: {', '.join(group_ids)}."
                 )
-            elif interfaces_listed and not interfaces:
+            elif interfaces_listed and not interfaces and not removed_interface_ids:
                 parts.append(
                     "No security group in this account and region has a rule that references it; a rule in "
                     "another account's security group (over VPC peering or in a shared VPC) still can."
                 )
+        if removed_interface_ids:
+            parts.append(
+                f"This call just removed {self._count(len(removed_interface_ids), 'orphaned Lambda network interface')}"
+                f" from it: {', '.join(removed_interface_ids)}. AWS can take a moment to release the group after"
+                " that; deleting it again shortly may succeed."
+            )
         return IHSecurityGroupInUse(
             " ".join(parts),
             error,
             group_id=group_id,
             network_interfaces=interfaces,
             referencing_group_ids=group_ids,
+            removed_network_interface_ids=removed_interface_ids,
         )
 
-    def _remove_orphaned_lambda_interfaces(self) -> bool:
+    @staticmethod
+    def _reason(err: Exception) -> str:
+        """Why a lookup failed, for a message: the AWS error code, or botocore's message."""
+        if isinstance(err, ClientError):
+            return err.response["Error"].get("Code", "Unknown")
+        return str(err)
+
+    def _remove_orphaned_lambda_interfaces(self) -> List[str]:
         """Delete the group's network interfaces that deleted Lambda functions left behind.
 
         An interface that is already gone counts as removed. One that can't be deleted for another
         reason is logged and left.
 
-        :return: ``True`` if at least one interface was removed, so deleting the group again can help.
+        :return: IDs of the interfaces removed; if there are any, deleting the group again can help.
         :raises ClientError: If the group's network interfaces can't be listed.
         """
-        removed = False
+        removed: List[str] = []
         for interface in self.network_interfaces:
             if not interface.is_orphaned_lambda_interface:
                 continue
@@ -314,11 +335,11 @@ class SecurityGroup(AWSResource):
                     interface.description,
                     self._resource_id,
                 )
-                removed = True
+                removed.append(interface_id)
             except ClientError as err:
                 if err.response["Error"]["Code"] == "InvalidNetworkInterfaceID.NotFound":
                     LOG.info("Network interface %s does not exist.", interface_id)
-                    removed = True
+                    removed.append(interface_id)
                 else:
                     LOG.warning(
                         "Couldn't delete orphaned Lambda network interface %s of Security Group %s: %s",

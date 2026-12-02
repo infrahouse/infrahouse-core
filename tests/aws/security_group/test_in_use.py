@@ -6,7 +6,7 @@ from typing import Dict, List, Optional
 from unittest import mock
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 
 from infrahouse_core.aws.exceptions import IHAWSException, IHSecurityGroupInUse
 from infrahouse_core.aws.security_group import NetworkInterface, SecurityGroup
@@ -83,8 +83,8 @@ class FakeEC2:
         self.referencing_groups = referencing_groups or {}
         self.delete_group_errors = list(delete_group_errors or [])
         self.delete_interface_errors = delete_interface_errors or {}
-        self.interface_error: Optional[ClientError] = None
-        self.group_error: Optional[ClientError] = None
+        self.interface_error: Optional[Exception] = None
+        self.group_error: Optional[Exception] = None
         self.client.get_paginator.side_effect = self._get_paginator
         self.client.delete_security_group.side_effect = self._delete_security_group
         self.client.delete_network_interface.side_effect = self._delete_network_interface
@@ -323,6 +323,22 @@ def test_delete_in_use_lookup_fails():
     assert "Couldn't list the security groups that reference it: UnauthorizedOperation" in message
 
 
+def test_delete_in_use_lookup_connection_error():
+    """A botocore error in the lookups, such as a connection error, doesn't replace the in-use error either."""
+    fake = FakeEC2(delete_group_errors=[_dependency_violation()])
+    fake.interface_error = EndpointConnectionError(endpoint_url="https://ec2.us-east-1.amazonaws.com/")
+    fake.group_error = EndpointConnectionError(endpoint_url="https://ec2.us-east-1.amazonaws.com/")
+    with pytest.raises(IHSecurityGroupInUse) as exc_info:
+        _security_group(fake).delete()
+    message = exc_info.value.message
+    assert message.startswith(f"Security group {SG_ID} has a dependent object. ")
+    assert (
+        "Couldn't list its network interfaces: Could not connect to the endpoint URL: \"https://ec2.us-east-1"
+        in message
+    )
+    assert "Couldn't list the security groups that reference it: Could not connect" in message
+
+
 def test_in_use_error_is_a_client_error():
     """The in-use error still is the DependencyViolation ClientError, with the clearer message, chained."""
     fake = FakeEC2(
@@ -362,6 +378,19 @@ def test_in_use_error_pickles():
     assert copy.referencing_group_ids == (OTHER_SG_ID,)
     assert copy.response == exc_info.value.response
     assert str(copy) == str(exc_info.value)
+
+
+def test_in_use_error_pickles_removed_interfaces():
+    """The IDs of the interfaces removed before the last try survive pickling too."""
+    error = IHSecurityGroupInUse(
+        "in use",
+        _dependency_violation(),
+        group_id=SG_ID,
+        removed_network_interface_ids=["eni-085042e5c96fc7282"],
+    )
+    copy = pickle.loads(pickle.dumps(error))
+    assert copy.removed_network_interface_ids == ("eni-085042e5c96fc7282",)
+    assert copy.group_id == SG_ID
 
 
 # -- delete(remove_orphaned_lambda_enis=True) ---------------------------------
@@ -427,6 +456,13 @@ def test_delete_flag_mixed_reports_what_remains():
     assert fake.deleted_interface_ids == ["eni-085042e5c96fc7282"]
     assert fake.client.delete_security_group.call_count == 2
     assert [i.network_interface_id for i in exc_info.value.network_interfaces] == ["eni-0bbbbbbbbbbbbbbb1"]
+    assert exc_info.value.removed_network_interface_ids == ("eni-085042e5c96fc7282",)
+    assert exc_info.value.message == (
+        f"Security group {SG_ID} is in use by 1 network interface: "
+        f"eni-0bbbbbbbbbbbbbbb1 (in-use, instance {INSTANCE_ID}). "
+        "This call just removed 1 orphaned Lambda network interface from it: eni-085042e5c96fc7282. "
+        "AWS can take a moment to release the group after that; deleting it again shortly may succeed."
+    )
 
 
 def test_delete_flag_orphan_already_gone():
@@ -474,6 +510,50 @@ def test_delete_flag_all_orphan_deletes_fail():
     with pytest.raises(IHSecurityGroupInUse):
         _security_group(fake).delete(remove_orphaned_lambda_enis=True)
     assert fake.client.delete_security_group.call_count == 1
+
+
+def test_delete_flag_retry_not_released_yet():
+    """
+    EC2 hasn't released the group yet when the retry runs: the fresh lookup finds nothing, and the error
+    names the interfaces this call removed instead of pointing at other accounts' rules.
+    """
+    fake = FakeEC2(
+        interface_listings=[
+            [
+                _orphaned_lambda_interface("eni-085042e5c96fc7282"),
+                _orphaned_lambda_interface("eni-0c52bba8fe12f7108"),
+            ],
+            [],
+        ],
+        delete_group_errors=[_dependency_violation(), _dependency_violation()],
+    )
+    with pytest.raises(IHSecurityGroupInUse) as exc_info:
+        _security_group(fake).delete(remove_orphaned_lambda_enis=True)
+
+    error = exc_info.value
+    assert error.network_interfaces == ()
+    assert error.removed_network_interface_ids == ("eni-085042e5c96fc7282", "eni-0c52bba8fe12f7108")
+    assert error.message == (
+        f"Security group {SG_ID} has a dependent object, but no network interface is in it. "
+        "This call just removed 2 orphaned Lambda network interfaces from it: "
+        "eni-085042e5c96fc7282, eni-0c52bba8fe12f7108. "
+        "AWS can take a moment to release the group after that; deleting it again shortly may succeed."
+    )
+    assert "another account" not in error.message
+
+
+def test_delete_flag_retry_other_error():
+    """A retry that fails with an error other than DependencyViolation raises it as is."""
+    fake = FakeEC2(
+        interface_listings=[[_orphaned_lambda_interface("eni-085042e5c96fc7282")]],
+        delete_group_errors=[_dependency_violation(), _make_client_error("UnauthorizedOperation", "not allowed")],
+    )
+    with pytest.raises(ClientError) as exc_info:
+        _security_group(fake).delete(remove_orphaned_lambda_enis=True)
+
+    assert exc_info.value.response["Error"]["Code"] == "UnauthorizedOperation"
+    assert not isinstance(exc_info.value, IHSecurityGroupInUse)
+    assert fake.client.delete_security_group.call_count == 2
 
 
 def test_delete_flag_group_gone_on_retry():
