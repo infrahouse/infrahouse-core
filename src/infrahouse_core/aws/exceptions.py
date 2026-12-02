@@ -8,7 +8,7 @@ The module exceptions are inherited from the upper module exceptions.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, Optional, Sequence, Tuple
 
 from botocore.exceptions import ClientError
 
@@ -36,6 +36,52 @@ class IHBootstrapTimeout(IHBootstrapException):
 
 class IHBootstrapUnknown(IHBootstrapException):
     """The instance bootstrap state can not be determined"""
+
+
+class IHEC2Exception(IHAWSException):
+    """EC2 related InfraHouse exception"""
+
+
+class IHEC2InstanceNotFound(IHEC2Exception, ClientError):
+    """EC2 doesn't know the instance.
+
+    EC2 says so in two ways. For an ID it has no record of, ``DescribeInstances`` fails with
+    ``InvalidInstanceID.NotFound``. A terminated instance stays listed for a while, then EC2 purges it, and from
+    then on ``DescribeInstances`` succeeds with no reservation in the response. Both raise this.
+
+    It is the ``ClientError`` EC2 returns for an unknown ID: ``response["Error"]["Code"]`` is
+    ``InvalidInstanceID.NotFound``, so callers that already handle that error handle a purged instance the same way.
+    When EC2 returned the error, this is chained to it, :attr:`original_error` holds it, and its operation name is
+    kept. When EC2 returned no reservation, :attr:`original_error` is ``None`` and the operation is
+    ``DescribeInstances``. Either way ``response["Error"]["Message"]`` is :attr:`message`.
+
+    :param instance_id: ID of the instance.
+    :param error: The ``InvalidInstanceID.NotFound`` error EC2 returned, or ``None`` when it returned no reservation.
+    """
+
+    ERROR_CODE = "InvalidInstanceID.NotFound"
+    OPERATION_NAME = "DescribeInstances"
+
+    def __init__(self, instance_id: str, error: Optional[ClientError] = None):
+        message = (
+            f"Instance {instance_id} is not known to EC2: it doesn't exist in this account and region, "
+            "or it was terminated and EC2 no longer lists it."
+        )
+        if error is None:
+            response = {"Error": {"Code": self.ERROR_CODE, "Message": message}}
+            operation_name = self.OPERATION_NAME
+        else:
+            response = dict(error.response)
+            response["Error"] = {**error.response.get("Error", {}), "Message": message}
+            operation_name = error.operation_name
+        super().__init__(response, operation_name)
+        self.message = message
+        self.instance_id = instance_id
+        self.original_error = error
+
+    def __reduce__(self) -> Tuple[Callable[..., IHEC2InstanceNotFound], tuple]:
+        """Pickle as this class, not as the plain ``ClientError`` that ``ClientError.__reduce__`` gives."""
+        return self.__class__, (self.instance_id, self.original_error)
 
 
 class IHDynamoDBException(IHAWSException):

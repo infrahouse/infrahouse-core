@@ -20,6 +20,7 @@ from infrahouse_core.aws.exceptions import (
     IHBootstrapFailed,
     IHBootstrapTimeout,
     IHBootstrapUnknown,
+    IHEC2InstanceNotFound,
 )
 from infrahouse_core.timeout import timeout
 from infrahouse_core.validation import (
@@ -72,6 +73,11 @@ class CommandStatus(Enum):
 class EC2Instance:
     """
     EC2Instance represents an EC2 instance.
+
+    The properties that read the instance's description (``state``, ``tags``, ``private_dns_name``,
+    ``private_ip``, ``public_ip``, ``hostname``) raise
+    :class:`~infrahouse_core.aws.exceptions.IHEC2InstanceNotFound` when EC2 doesn't know the instance,
+    including one terminated long enough ago that EC2 purged it. ``exists`` returns ``False`` then.
     """
 
     def __init__(  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -189,6 +195,7 @@ class EC2Instance:
         :return: Instance's private hostname, i.e. the first part of the private DNS name.
             For example, if the private DNS name is ip-10-0-0-1.eu-west-1.compute.internal,
             the hostname is ip-10-0-0-1.
+        :raise IHEC2InstanceNotFound: when EC2 doesn't know the instance.
         """
         return self.private_dns_name.split(".")[0] if self.private_dns_name else None
 
@@ -198,6 +205,7 @@ class EC2Instance:
         :return: Instance's private DNS name.
             This name is for use inside the VPC and is not accessible from the
             public Internet.
+        :raise IHEC2InstanceNotFound: when EC2 doesn't know the instance.
         """
         return self._describe_instance["PrivateDnsName"]
 
@@ -206,6 +214,7 @@ class EC2Instance:
         """
         :return: Instance's private IP address.
             Can be None if the instance is in a transitional lifecycle state.
+        :raise IHEC2InstanceNotFound: when EC2 doesn't know the instance.
         """
         return self._describe_instance.get("PrivateIpAddress")
 
@@ -214,6 +223,7 @@ class EC2Instance:
         """
         :return: Instance's public IP address.
             Can be None if the instance is not configured to have a public IP.
+        :raise IHEC2InstanceNotFound: when EC2 doesn't know the instance.
         """
         return self._describe_instance.get("PublicIpAddress")
 
@@ -242,6 +252,7 @@ class EC2Instance:
             - ``terminated``: The instance has been shut down.
             - ``stopping``: The instance is stopping.
             - ``stopped``: The instance has been stopped.
+        :raise IHEC2InstanceNotFound: when EC2 doesn't know the instance, e.g. it was terminated and purged.
         """
         return self._describe_instance["State"]["Name"]
 
@@ -249,6 +260,7 @@ class EC2Instance:
     def tags(self) -> dict:
         """
         :return: A dictionary with the instance tags. Keys are tag names, and values - the tag values.
+        :raise IHEC2InstanceNotFound: when EC2 doesn't know the instance.
         """
         # Tags are returned as a list of dictionaries, where each dictionary has 'Key' and 'Value' keys.
         # We want to expose them as a dictionary, where the key is the tag name and the value - the tag value.
@@ -260,8 +272,9 @@ class EC2Instance:
         Check whether the instance currently exists.
 
         An instance is considered non-existent if its state is
-        ``terminated`` or ``shutting-down``, or if the describe call
-        fails with ``InvalidInstanceID.NotFound``.
+        ``terminated`` or ``shutting-down``, or if EC2 doesn't know it:
+        the describe call fails with ``InvalidInstanceID.NotFound``, or,
+        for an instance EC2 purged after termination, returns no reservation.
 
         :return: ``True`` if the instance exists and is not terminated.
         """
@@ -399,22 +412,35 @@ class EC2Instance:
             sleep(poll_interval)
 
     @cached_property_with_ttl(ttl=10)
-    def _describe_instance(self):
+    def _describe_instance(self) -> dict:
         """
         Describe the instance - fetch instance data from AWS.
 
+        Only a description is cached: ``cached_property_with_ttl`` stores what the function returns, so when it
+        raises, nothing is stored and the next read asks EC2 again. An instance that isn't listed yet (EC2 is
+        eventually consistent) is seen on the next read, not reported missing for the TTL.
+
         :return: A dictionary with the instance data as returned by the
             ``describe_instances`` method of the EC2 client.
+        :raise IHEC2InstanceNotFound: when EC2 doesn't know the instance: ``describe_instances`` fails with
+            ``InvalidInstanceID.NotFound``, or returns no reservation (or a reservation with no instance),
+            which is what EC2 returns for an instance it purged after termination.
         """
-        return self.ec2_client.describe_instances(
-            InstanceIds=[
-                self.instance_id,
-            ],
-        )[
-            "Reservations"
-        ][0][
-            "Instances"
-        ][0]
+        try:
+            response = self.ec2_client.describe_instances(
+                InstanceIds=[
+                    self.instance_id,
+                ],
+            )
+        except ClientError as err:
+            if err.response["Error"]["Code"] == "InvalidInstanceID.NotFound":
+                raise IHEC2InstanceNotFound(self.instance_id, err) from err
+            raise
+
+        for reservation in response.get("Reservations", []):
+            for instance in reservation.get("Instances", []):
+                return instance
+        raise IHEC2InstanceNotFound(self.instance_id)
 
     def _bootstrap_diagnostics(self, send_timeout: int = 30, execution_timeout: int = 30) -> str:
         """

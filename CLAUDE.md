@@ -52,7 +52,11 @@ The library is organized into two main areas under `src/infrahouse_core/`:
 ### AWS Module (`aws/`)
 - `__init__.py` - AWS session management, SSO login, role assumption, credential handling
 - `asg.py` / `asg_instance.py` - AutoScaling Group and instance lifecycle management
-- `ec2_instance.py` - EC2 instance wrapper with SSM command execution support
+- `ec2_instance.py` - EC2 instance wrapper with SSM command execution support. When EC2 doesn't know the instance
+  (`InvalidInstanceID.NotFound`, or, for one purged after termination, `describe_instances` returning no
+  reservation), the properties that read the description raise `IHEC2InstanceNotFound` and `exists` is `False`.
+  `IHEC2InstanceNotFound` still is that `ClientError` (code `InvalidInstanceID.NotFound`), chained to EC2's error
+  when there was one. It isn't cached: `cached_property_with_ttl` stores only returned values
 - `instance_identity.py` - `InstanceIdentity(document, signature).verify(...)` verifies an EC2 instance identity
   document's RSA-2048 PKCS#7 signature against AWS's certificate for the region, from `InstanceIdentityCertificates`
   (`instance_identity_certificates.pem`, package data; a region not in it, or an expired certificate, fails closed)
@@ -76,7 +80,10 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   removed (`removed_network_interface_ids`); waiting and trying again is the caller's. A lookup that fails
   (`ClientError` or `BotoCoreError`) is named in the message, never raised in place of the in-use error.
   EC2 doesn't model its error codes in botocore: its codes come from the EC2 API reference
-- `route53/zone.py` - Route53 zone and DNS record management
+- `route53/zone.py` - Route53 zone and DNS record management. A records are round-robin: `add_record()` appends
+  an IP and `delete_record()` removes one. Neither writes a value twice, and both drop duplicates older versions
+  wrote; `delete_record()` removes every copy of the IP and DELETEs the record when none is left, with the values
+  and TTL as Route53 holds them (one read), since Route53 rejects a DELETE that doesn't match
 - `config.py` - AWS config file parsing
 
 ### General Utilities
