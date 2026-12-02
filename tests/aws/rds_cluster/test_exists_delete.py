@@ -89,3 +89,23 @@ def test_delete_unexpected_error():
         with pytest.raises(ClientError) as exc_info:
             cluster.delete()
         assert exc_info.value.response["Error"]["Code"] == "AccessDeniedException"
+
+
+def test_exists_false_for_no_clusters():
+    """No cluster in the response (issue #177): the cluster doesn't exist."""
+    cluster = RDSCluster(DB_CLUSTER_ID, region="us-east-1")
+    mock_client = mock.MagicMock()
+    mock_client.describe_db_clusters.return_value = {"DBClusters": []}
+    with mock.patch.object(RDSCluster, "_client", new_callable=mock.PropertyMock, return_value=mock_client):
+        assert cluster.exists is False
+
+
+def test_delete_no_clusters():
+    """No cluster in the response (issue #177): delete() is a no-op, not an IndexError."""
+    cluster = RDSCluster(DB_CLUSTER_ID, region="us-east-1")
+    mock_client = mock.MagicMock()
+    mock_client.describe_db_clusters.return_value = {"DBClusters": []}
+    with mock.patch.object(RDSCluster, "_client", new_callable=mock.PropertyMock, return_value=mock_client):
+        cluster.delete()
+    mock_client.delete_db_instance.assert_not_called()
+    mock_client.delete_db_cluster.assert_not_called()

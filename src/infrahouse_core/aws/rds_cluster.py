@@ -37,10 +37,13 @@ class RDSCluster(AWSResource):
 
     @property
     def exists(self) -> bool:
-        """Return ``True`` if the DB cluster exists."""
+        """Return ``True`` if the DB cluster exists.
+
+        Returns ``False`` if the API raises ``DBClusterNotFoundFault`` or returns no cluster.
+        """
         try:
-            self._client.describe_db_clusters(DBClusterIdentifier=self._resource_id)
-            return True
+            response = self._client.describe_db_clusters(DBClusterIdentifier=self._resource_id)
+            return bool(response.get("DBClusters"))
         except ClientError as err:
             if err.response["Error"]["Code"] == "DBClusterNotFoundFault":
                 return False
@@ -57,12 +60,16 @@ class RDSCluster(AWSResource):
         # Get cluster members before deletion
         try:
             response = self._client.describe_db_clusters(DBClusterIdentifier=self._resource_id)
-            members = response["DBClusters"][0].get("DBClusterMembers", [])
         except ClientError as err:
             if err.response["Error"]["Code"] == "DBClusterNotFoundFault":
                 LOG.info("RDS cluster %s does not exist.", self._resource_id)
                 return
             raise
+        clusters = response.get("DBClusters", [])
+        if not clusters:
+            LOG.info("RDS cluster %s does not exist.", self._resource_id)
+            return
+        members = clusters[0].get("DBClusterMembers", [])
 
         # Delete member instances first
         for member in members:
