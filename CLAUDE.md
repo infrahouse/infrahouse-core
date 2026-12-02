@@ -69,6 +69,15 @@ The library is organized into two main areas under `src/infrahouse_core/`:
 - `instance_identity.py` - `InstanceIdentity(document, signature).verify(...)` verifies an EC2 instance identity
   document's RSA-2048 PKCS#7 signature against AWS's certificate for the region, from `InstanceIdentityCertificates`
   (`instance_identity_certificates.pem`, package data; a region not in it, or an expired certificate, fails closed)
+- `cognito_user_pool.py` - `CognitoUserPool(user_pool_id)`, the ID after `userpool/` in the ARN (e.g.
+  `us-east-1_CWbduwxZL`); without `region`, the client is made in the region the ID starts with. `delete()` describes
+  the pool, raises `IHCognitoUserPoolDeletionProtected` (not a `ClientError`) when `DeletionProtection` is `ACTIVE`
+  without touching anything (turning it off takes `UpdateUserPool`, which resets every setting it isn't given: the
+  caller's decision), deletes the prefix `Domain` and the `CustomDomain` (`DeleteUserPool` fails while one exists),
+  then the pool. A domain or pool already gone counts as deleted. Cognito returns the generic
+  `InvalidParameterException` for a protected pool, so an `InvalidParameterException` from a delete is explained by
+  describing the pool again (a failed lookup is logged and the original error raised). `deletion_protection` /
+  `domains` raise `IHCognitoUserPoolNotFound` (a `ClientError`, code `ResourceNotFoundException`)
 - `dynamodb.py` - DynamoDB table wrapper with distributed lock support
 - `efs_file_system.py` - `EFSFileSystem(file_system_id)`, the ID from a `file-system/fs-...` ARN. `delete()` goes in
   the order EFS requires: access points, then mount targets, then a poll (module-level `monotonic` / `sleep`, patched
