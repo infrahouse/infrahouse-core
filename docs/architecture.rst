@@ -157,6 +157,11 @@ This means rapid successive reads (e.g. checking ``instance.state`` twice in a
 tight loop) hit the cache, but reads separated by more than 10 seconds always
 get fresh data.
 
+Only returned values are cached.  When the property raises, nothing is stored
+and the next read calls the API again.  For example, ``EC2Instance`` raises
+``IHEC2InstanceNotFound`` for an instance EC2 doesn't list (yet, or any more),
+and the next read asks EC2 again rather than repeating that answer for 10 seconds.
+
 
 Client Lifecycle
 ================
