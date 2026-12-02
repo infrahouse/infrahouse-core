@@ -156,3 +156,7 @@ What it doesn't check
   infrahouse-toolkit. To check a release, run ``ih-aws`` with two profiles of one sso-session.
 - **The error paths.** A denied approval, the 10-minute timeout, stray requests to the callback server, and a callback
   port that can't be bound are covered by the unit tests in ``tests/aws/sso_login``, against a fake AWS.
+- **The page in the browser.** After the PKCE login, check by eye that the browser shows "Signed in to AWS" on a
+  centred card, and that the address bar shows ``http://127.0.0.1:<port>/oauth/callback`` with no ``code`` or
+  ``state``. The unit tests in ``tests/aws/sso_login/test_callback_page.py`` check the page's status, headers, text and
+  script, but no browser runs the script there.

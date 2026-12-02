@@ -338,6 +338,8 @@ class FakeBrowser:
         self.opens = opens
         self.urls: List[str] = []
         self.responses: List[Tuple[Optional[int], str]] = []
+        # The headers of each response in ``responses`` that arrived, in the same order.
+        self.headers: List[http.client.HTTPMessage] = []
         self._thread: Optional[threading.Thread] = None
 
     def __call__(self, url: str, *args, **kwargs) -> bool:  # pylint: disable=unused-argument
@@ -370,6 +372,7 @@ class FakeBrowser:
                 connection = http.client.HTTPConnection(host, port, timeout=5)
                 connection.request("GET", request(path, state))
                 response = connection.getresponse()
+                self.headers.append(response.headers)
                 self.responses.append((response.status, response.read().decode()))
                 connection.close()
             except OSError as err:
@@ -441,7 +444,8 @@ class FakeAWS:
     It is a ``before-send`` handler on every botocore session the test creates, so everything up to the HTTP request
     runs for real: profile and token loading, credential resolution, request signing, and the errors botocore raises.
     GetRoleCredentials accepts only the tokens in ``valid_tokens`` and answers any other with 401
-    UnauthorizedException, as AWS does for a revoked token or an ended SSO session. Any other request fails the test.
+    UnauthorizedException, as AWS does for a revoked token or an ended SSO session. STS answers GetCallerIdentity, or,
+    when ``sts_error`` is set to ``(HTTP status, code, message)``, that error. Any other request fails the test.
     """
 
     ROLE_ACCESS_KEY = "ASIAFAKEROLEACCESSKEY"
@@ -451,6 +455,8 @@ class FakeAWS:
         self.valid_tokens = {ACCESS_TOKEN}
         self.role_credential_tokens: List[str] = []
         self.sts_authorizations: List[str] = []
+        self.sts_hosts: List[str] = []
+        self.sts_error: Optional[Tuple[int, str, str]] = None
 
     def __call__(self, request, **kwargs):  # pylint: disable=unused-argument
         url = urlsplit(request.url)
@@ -458,6 +464,11 @@ class FakeAWS:
             return self._get_role_credentials(request, url)
         if url.hostname.startswith("sts."):
             self.sts_authorizations.append(_text(request.headers["Authorization"]))
+            self.sts_hosts.append(url.hostname)
+            if self.sts_error is not None:
+                status, code, message = self.sts_error
+                body = STS_ERROR_RESPONSE.format(code=code, message=message).encode()
+                return AWSResponse(request.url, status, {"Content-Type": "text/xml"}, _Body(body))
             return AWSResponse(request.url, 200, {"Content-Type": "text/xml"}, _Body(STS_RESPONSE))
         raise AssertionError(f"Unexpected request to {url.hostname}")
 
@@ -489,6 +500,13 @@ STS_RESPONSE = b"""<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/d
   </GetCallerIdentityResult>
   <ResponseMetadata><RequestId>01234567-89ab-cdef-0123-456789abcdef</RequestId></ResponseMetadata>
 </GetCallerIdentityResponse>
+"""
+
+
+STS_ERROR_RESPONSE = """<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <Error><Type>Sender</Type><Code>{code}</Code><Message>{message}</Message></Error>
+  <RequestId>01234567-89ab-cdef-0123-456789abcdef</RequestId>
+</ErrorResponse>
 """
 
 

@@ -131,7 +131,8 @@ def aws_sso_login(
     :type aws_config: AWSConfig
     :param profile_name: AWS profile to log in with. It must have an ``sso_session``.
     :type profile_name: str
-    :param region: Region for the returned session. Defaults to the profile's region.
+    :param region: Region for the returned session. If None, botocore resolves it as for any session:
+        ``AWS_DEFAULT_REGION``, then the profile's ``region``.
     :type region: str
     :param use_device_code: Use the device flow even if a local browser could finish the PKCE flow, e.g. to
         approve on another device.
@@ -161,7 +162,9 @@ def aws_sso_login(
         cache_dir,
         token["expiresAt"].strftime(_UTC_FORMAT),
     )
-    return Session(profile_name=profile_name, region_name=region or aws_config.get_region(profile_name))
+    # botocore resolves a region of None as for any session, AWS_DEFAULT_REGION before the profile's region, so the
+    # session has the same region as one that get_aws_session() builds from a cached token.
+    return Session(profile_name=profile_name, region_name=region)
 
 
 def _log_in(login: _Login, use_device_code: bool) -> dict:
@@ -310,6 +313,110 @@ def _get_oidc_base_url(sso_oidc: Any) -> str:
     return resolved["base_url"]
 
 
+# The one script on the callback pages. It takes the authorization code and the state out of the address bar and the
+# browser's history; the server has read them by the time the page renders. The CSP allows this script by its hash.
+_CALLBACK_PAGE_SCRIPT = f'history.replaceState(null, "", "{_CALLBACK_PATH}");'
+_CALLBACK_PAGE_CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-"
+    + base64.b64encode(hashlib.sha256(_CALLBACK_PAGE_SCRIPT.encode("utf-8")).digest()).decode("ascii")
+    + "'"
+)
+# Inline only: the CSP allows no other source.
+_CALLBACK_PAGE_STYLE = """
+:root { color-scheme: light dark; }
+body {
+  margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  background: #f3f4f6; color: #111827;
+}
+main {
+  max-width: 26rem; margin: 1.5rem; padding: 2.5rem 2rem; text-align: center;
+  background: #ffffff; border-radius: 0.75rem; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+.mark {
+  width: 3rem; height: 3rem; margin: 0 auto 1rem; border-radius: 50%; color: #ffffff;
+  font-size: 1.75rem; font-weight: 700; line-height: 3rem;
+}
+.ok { background: #16a34a; }
+.error { background: #dc2626; }
+.notice { background: #6b7280; }
+h1 { margin: 0 0 0.5rem; font-size: 1.375rem; font-weight: 600; }
+p { margin: 0; color: #4b5563; line-height: 1.5; }
+@media (prefers-color-scheme: dark) {
+  body { background: #111827; color: #f9fafb; }
+  main { background: #1f2937; box-shadow: none; }
+  p { color: #d1d5db; }
+}
+"""
+
+
+class _CallbackPage(NamedTuple):
+    """
+    A page the callback server answers the browser with: a small self-contained HTML page, a card in the system font.
+
+    Every text on it is fixed. Nothing from the request goes into the page.
+    """
+
+    status: int
+    # The CSS class of the mark: ok, error or notice.
+    tone: str
+    # An HTML character reference, e.g. &#10003; for a check mark.
+    mark: str
+    title: str
+    text: str
+
+    def render(self) -> bytes:
+        """
+        Build the page.
+
+        :return: The HTML document, UTF-8 encoded. It loads nothing, and its one script is ``_CALLBACK_PAGE_SCRIPT``.
+        """
+        return (
+            "<!DOCTYPE html>\n"
+            '<html lang="en">\n'
+            "<head>\n"
+            '<meta charset="utf-8">\n'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            f"<title>{self.title}</title>\n"
+            f"<style>{_CALLBACK_PAGE_STYLE}</style>\n"
+            "</head>\n"
+            "<body>\n"
+            "<main>\n"
+            f'<div class="mark {self.tone}" aria-hidden="true">{self.mark}</div>\n'
+            f"<h1>{self.title}</h1>\n"
+            f"<p>{self.text}</p>\n"
+            "</main>\n"
+            f"<script>{_CALLBACK_PAGE_SCRIPT}</script>\n"
+            "</body>\n"
+            "</html>\n"
+        ).encode("utf-8")
+
+
+_SIGNED_IN_PAGE = _CallbackPage(
+    200, "ok", "&#10003;", "Signed in to AWS", "You can close this tab and go back to the terminal."
+)
+_FAILED_PAGE = _CallbackPage(
+    200, "error", "&#10007;", "AWS sign-in failed", "Go back to the terminal to see what went wrong."
+)
+_WRONG_STATE_PAGE = _CallbackPage(
+    400,
+    "error",
+    "!",
+    "Not the sign-in in progress",
+    "This request does not belong to the AWS sign-in in progress. Go back to the terminal and open the URL it shows.",
+)
+_INCOMPLETE_PAGE = _CallbackPage(
+    400,
+    "error",
+    "!",
+    "Incomplete sign-in response",
+    "The request has neither an authorization code nor an error. Go back to the terminal and open the URL it shows.",
+)
+_NOT_FOUND_PAGE = _CallbackPage(
+    404, "notice", "?", "Not found", "This local server only completes the AWS sign-in. Go back to the terminal."
+)
+
+
 class _CallbackServer(HTTPServer):
     """
     The server on 127.0.0.1 that the browser comes back to with the authorization code, on a free port.
@@ -427,27 +534,23 @@ class _CallbackHandler(BaseHTTPRequestHandler):
         """Act on the browser's redirect, and reject everything else."""
         url = urlsplit(self.path)
         if url.path != _CALLBACK_PATH:
-            self._send_text(404, "Not found.")
+            self._send_page(_NOT_FOUND_PAGE)
             return
 
         params = parse_qs(url.query)
         state = params.get("state", [None])[0]
         if state is None or not hmac.compare_digest(state.encode("utf-8"), self.server.expected_state.encode("utf-8")):
-            self._send_text(
-                400,
-                "This request does not belong to the login in progress. Return to the terminal and use the URL it"
-                " shows.",
-            )
+            self._send_page(_WRONG_STATE_PAGE)
             return
 
         if "error" in params:
             self.server.set_error(params["error"][0], params.get("error_description", [None])[0])
-            self._send_text(200, "The AWS SSO login failed. Return to the terminal for details.")
+            self._send_page(_FAILED_PAGE)
         elif "code" in params:
             self.server.set_code(params["code"][0])
-            self._send_text(200, "The AWS SSO login is finished. You can close this window.")
+            self._send_page(_SIGNED_IN_PAGE)
         else:
-            self._send_text(400, "The request has neither an authorization code nor an error.")
+            self._send_page(_INCOMPLETE_PAGE)
 
     def log_message(self, format: str, *args: Any) -> None:  # pylint: disable=redefined-builtin
         """
@@ -471,18 +574,22 @@ class _CallbackHandler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
-    def _send_text(self, status: int, text: str) -> None:
+    def _send_page(self, page: _CallbackPage) -> None:
         """
-        Answer the request with a short plain-text page.
+        Answer the request with one of the callback pages.
 
-        :param status: The HTTP status code.
-        :param text: The page's text.
+        The CSP lets the page run only its own script and use only its inline style, and ``no-store`` keeps the page,
+        whose request had the authorization code in it, out of the browser's cache.
+
+        :param page: The page, with its HTTP status code.
         """
-        LOG.debug("Answered an OAuth callback request with HTTP %d", status)
-        body = f"{text}\n".encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        LOG.debug("Answered an OAuth callback request with HTTP %d", page.status)
+        body = page.render()
+        self.send_response(page.status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Security-Policy", _CALLBACK_PAGE_CSP)
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
