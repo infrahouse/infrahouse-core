@@ -165,7 +165,7 @@ infrahouse\_core.aws.ec2\_instance module
    :show-inheritance:
 
 infrahouse\_core.aws.efs\_file\_system module
---------------------------------------------
+---------------------------------------------
 
 .. automodule:: infrahouse_core.aws.efs_file_system
    :members:
