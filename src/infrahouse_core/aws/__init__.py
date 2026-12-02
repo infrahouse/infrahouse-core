@@ -21,6 +21,7 @@ import json
 import sys
 from logging import getLogger
 from os import environ
+from typing import Optional
 
 import boto3
 import requests
@@ -49,6 +50,82 @@ VALUE_MAP = {
 }
 
 LOG = getLogger(__name__)
+
+# What AWS answers when it rejects the credentials themselves: they expired, or it doesn't know them. STS models only
+# ExpiredTokenException; the other three are AWS's common errors, which no service model lists.
+_EXPIRED_CREDENTIALS_CODES = frozenset({"ExpiredToken", "ExpiredTokenException"})
+_CREDENTIAL_ERROR_CODES = frozenset(
+    {"ExpiredToken", "ExpiredTokenException", "InvalidClientTokenId", "UnrecognizedClientException"}
+)
+
+
+class _CredentialErrorMessage:
+    """
+    The one line :func:`get_aws_session` logs when it has no usable AWS credentials: where they came from, and what
+    to do about it.
+    """
+
+    @classmethod
+    def missing(cls, aws_config: AWSConfig, aws_profile: Optional[str]) -> str:
+        """
+        The message for credentials that botocore can't find (``NoCredentialsError``).
+
+        :param aws_config: AWS config, for the list of profiles.
+        :param aws_profile: The profile the session was for, or None if none was.
+        :return: The message.
+        """
+        if aws_profile:
+            what = (
+                f"Profile '{aws_profile}' has no AWS credentials. Configure them for the profile, or pass another"
+                " --aws-profile."
+            )
+        else:
+            what = (
+                "No AWS credentials found: none in the environment, no --aws-profile, and no 'default' profile."
+                " Pass --aws-profile, or set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY."
+            )
+        return f"{what} {cls._profiles(aws_config)}"
+
+    @staticmethod
+    def rejected(code: str, aws_profile: Optional[str]) -> str:
+        """
+        The message for credentials AWS rejected with one of ``_CREDENTIAL_ERROR_CODES``.
+
+        The credentials' source follows botocore's order: a profile passed to the session disables the environment's
+        credentials; without one, the environment's credentials come before ``AWS_PROFILE`` and the instance or
+        container role.
+
+        :param code: The error code AWS answered with.
+        :param aws_profile: The profile the session was for, or None if none was.
+        :return: The message.
+        """
+        problem = "have expired" if code in _EXPIRED_CREDENTIALS_CODES else "are not valid"
+        if aws_profile:
+            return (
+                f"The AWS credentials of profile '{aws_profile}' {problem} ({code}). Refresh the profile's"
+                " credentials, or pass another --aws-profile."
+            )
+        if _has_env_credentials():
+            return (
+                f"The AWS credentials in the environment (AWS_ACCESS_KEY_ID) {problem} ({code}). Refresh them,"
+                " unset AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN, or pass --aws-profile."
+            )
+        if environ.get("AWS_PROFILE"):
+            return (
+                f"The AWS credentials of profile '{environ['AWS_PROFILE']}' (from AWS_PROFILE) {problem} ({code})."
+                " Refresh the profile's credentials, or pass --aws-profile."
+            )
+        return (
+            f"The AWS credentials botocore found (no profile, none in the environment) {problem} ({code})."
+            " Pass --aws-profile."
+        )
+
+    @staticmethod
+    def _profiles(aws_config: AWSConfig) -> str:
+        """The profiles to choose from, for the end of the message."""
+        if not aws_config.profiles:
+            return "No AWS profiles are configured."
+        return f"Available profiles: {', '.join(aws_config.profiles)}."
 
 
 def assume_role(role_arn, region=None, session_name=None) -> dict:
@@ -122,8 +199,16 @@ def get_aws_session(aws_config: AWSConfig, aws_profile: str, aws_region: str, us
 
     If botocore can't use the cached token, because there is none, it expired and can't be refreshed, or AWS rejects
     it (e.g. the SSO session ended), it raises an ``SSOError`` or ``TokenRetrievalError``. Then
-    :func:`~infrahouse_core.aws.sso_login.aws_sso_login` logs in and saves a new token. Any other error is raised as
-    it is, including a ``KeyError`` or ``TypeError`` from a corrupt token file.
+    :func:`~infrahouse_core.aws.sso_login.aws_sso_login` logs in and saves a new token.
+
+    When there are no credentials at all (``NoCredentialsError``), or AWS rejects them because they expired or it
+    doesn't know them (``ExpiredToken``, ``ExpiredTokenException``, ``InvalidClientTokenId``,
+    ``UnrecognizedClientException``), it logs one error that says where the credentials came from, the environment or
+    a profile, and what to do, and exits with status 1. Any other error is raised as it is, including a ``KeyError``
+    or ``TypeError`` from a corrupt token file.
+
+    The session's region is ``aws_region``. If that is None, botocore resolves it, ``AWS_DEFAULT_REGION`` before the
+    profile's ``region``, whether or not a login ran.
 
     The login uses the authorization-code flow with PKCE in the local browser, or the device flow when no browser on
     this machine can finish that: in an SSH session, on Linux without a browser, or when the browser or the local
@@ -134,13 +219,15 @@ def get_aws_session(aws_config: AWSConfig, aws_profile: str, aws_region: str, us
     :param aws_profile: AWS profile. If None, the ``default`` profile is used when it exists and no credentials are
         set in the environment.
     :type aws_profile: str
-    :param aws_region: Region for the session.
+    :param aws_region: Region for the session. If None, botocore resolves it.
     :type aws_region: str
     :param use_device_code: If an SSO login is needed, use the device flow instead of the browser on this machine.
     :type use_device_code: bool
     :return: An authenticated AWS session.
     :rtype: Session
     :raise IHAWSException: If an SSO login is needed and fails.
+    :raise SystemExit: With status 1, if there are no credentials, or AWS rejects them as expired or unknown.
+    :raise ClientError: If STS answers with any other error, e.g. ``AccessDenied``.
     """
     if aws_profile is None and not _has_env_credentials() and "default" in aws_config.profiles:
         aws_profile = "default"
@@ -160,10 +247,15 @@ def get_aws_session(aws_config: AWSConfig, aws_profile: str, aws_region: str, us
         LOG.info("Connected to AWS as %s", response["Arn"])
         return aws_session
 
-    except NoCredentialsError as err:
-        LOG.error(err)
-        LOG.info("Try to run ih-aws with --aws-profile option.")
-        LOG.info("Available profiles:\n\t%s", "\n\t".join(aws_config.profiles))
+    except NoCredentialsError:
+        LOG.error(_CredentialErrorMessage.missing(aws_config, aws_profile))
+        sys.exit(1)
+
+    except ClientError as err:
+        code = err.response["Error"]["Code"]
+        if code not in _CREDENTIAL_ERROR_CODES:
+            raise
+        LOG.error(_CredentialErrorMessage.rejected(code, aws_profile))
         sys.exit(1)
 
     return boto3.Session(region_name=aws_region, profile_name=aws_profile)
