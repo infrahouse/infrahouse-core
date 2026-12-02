@@ -164,6 +164,14 @@ infrahouse\_core.aws.ec2\_instance module
    :undoc-members:
    :show-inheritance:
 
+infrahouse\_core.aws.efs\_file\_system module
+--------------------------------------------
+
+.. automodule:: infrahouse_core.aws.efs_file_system
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 infrahouse\_core.aws.elb\_listener module
 -----------------------------------------
 
