@@ -8,7 +8,7 @@ The module exceptions are inherited from the upper module exceptions.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, Optional, Sequence, Tuple
 
 from botocore.exceptions import ClientError
 
@@ -38,11 +38,43 @@ class IHBootstrapUnknown(IHBootstrapException):
     """The instance bootstrap state can not be determined"""
 
 
+class _NotFoundClientError(ClientError):
+    """A ``ClientError`` that says, for people, what AWS doesn't know.
+
+    AWS says a resource is missing in two ways: an error (each service has its own code), or, for some APIs, a
+    successful response with an empty list. Either way the subclass is the ``ClientError`` the service returns for a
+    missing resource, so callers that already handle that error handle the empty list the same way.
+    ``response["Error"]["Message"]`` is :attr:`message`. When AWS returned the error, this is chained to it,
+    :attr:`original_error` holds it, and its code and operation name are kept. When AWS returned an empty list,
+    :attr:`original_error` is ``None``, the code is :attr:`ERROR_CODE` and the operation is :attr:`OPERATION_NAME`.
+
+    :param message: What is missing, for people.
+    :param error: The error AWS returned, or ``None`` when it returned an empty list.
+    """
+
+    #: The code AWS returns when the resource is missing, from botocore's service model.
+    ERROR_CODE = ""
+    #: The operation that returned the empty list.
+    OPERATION_NAME = ""
+
+    def __init__(self, message: str, error: Optional[ClientError] = None):
+        if error is None:
+            response = {"Error": {"Code": self.ERROR_CODE, "Message": message}}
+            operation_name = self.OPERATION_NAME
+        else:
+            response = dict(error.response)
+            response["Error"] = {**error.response.get("Error", {}), "Message": message}
+            operation_name = error.operation_name
+        super().__init__(response, operation_name)
+        self.message = message
+        self.original_error = error
+
+
 class IHEC2Exception(IHAWSException):
     """EC2 related InfraHouse exception"""
 
 
-class IHEC2InstanceNotFound(IHEC2Exception, ClientError):
+class IHEC2InstanceNotFound(IHEC2Exception, _NotFoundClientError):
     """EC2 doesn't know the instance.
 
     EC2 says so in two ways. For an ID it has no record of, ``DescribeInstances`` fails with
@@ -63,25 +95,150 @@ class IHEC2InstanceNotFound(IHEC2Exception, ClientError):
     OPERATION_NAME = "DescribeInstances"
 
     def __init__(self, instance_id: str, error: Optional[ClientError] = None):
-        message = (
+        super().__init__(
             f"Instance {instance_id} is not known to EC2: it doesn't exist in this account and region, "
-            "or it was terminated and EC2 no longer lists it."
+            "or it was terminated and EC2 no longer lists it.",
+            error,
         )
-        if error is None:
-            response = {"Error": {"Code": self.ERROR_CODE, "Message": message}}
-            operation_name = self.OPERATION_NAME
-        else:
-            response = dict(error.response)
-            response["Error"] = {**error.response.get("Error", {}), "Message": message}
-            operation_name = error.operation_name
-        super().__init__(response, operation_name)
-        self.message = message
         self.instance_id = instance_id
-        self.original_error = error
 
     def __reduce__(self) -> Tuple[Callable[..., IHEC2InstanceNotFound], tuple]:
         """Pickle as this class, not as the plain ``ClientError`` that ``ClientError.__reduce__`` gives."""
         return self.__class__, (self.instance_id, self.original_error)
+
+
+class IHAutoScalingException(IHAWSException):
+    """Auto Scaling related InfraHouse exception"""
+
+
+class IHASGNotFound(IHAutoScalingException):
+    """Auto Scaling doesn't list the Auto Scaling group.
+
+    ``DescribeAutoScalingGroups`` has no not-found error: for a group name it doesn't know, it returns an empty
+    ``AutoScalingGroups`` list. So this is not a ``ClientError``.
+
+    :param asg_name: Name of the Auto Scaling group.
+    """
+
+    OPERATION_NAME = "DescribeAutoScalingGroups"
+
+    def __init__(self, asg_name: str):
+        self.message = (
+            f"Auto Scaling group {asg_name} doesn't exist: {self.OPERATION_NAME} lists no group by that name "
+            "in this account and region."
+        )
+        super().__init__(self.message)
+        self.asg_name = asg_name
+
+    def __reduce__(self) -> Tuple[Callable[..., IHASGNotFound], tuple]:
+        """Pickle with the group name, which the constructor takes, not the message."""
+        return self.__class__, (self.asg_name,)
+
+
+class IHASGInstanceNotFound(IHAutoScalingException):
+    """Auto Scaling doesn't list the instance, so it has no lifecycle state.
+
+    The instance isn't in an Auto Scaling group: it was detached, was never in one, or was terminated long enough
+    ago that Auto Scaling no longer lists it. EC2 may still know it. ``DescribeAutoScalingInstances`` has no
+    not-found error: it returns an empty ``AutoScalingInstances`` list. So this is not a ``ClientError``.
+
+    :param instance_id: ID of the instance.
+    """
+
+    OPERATION_NAME = "DescribeAutoScalingInstances"
+
+    def __init__(self, instance_id: str):
+        self.message = (
+            f"Auto Scaling doesn't list instance {instance_id}: {self.OPERATION_NAME} returned no instance. "
+            "It isn't in an Auto Scaling group: it was detached, was never in one, "
+            "or was terminated long enough ago that Auto Scaling no longer lists it."
+        )
+        super().__init__(self.message)
+        self.instance_id = instance_id
+
+    def __reduce__(self) -> Tuple[Callable[..., IHASGInstanceNotFound], tuple]:
+        """Pickle with the instance ID, which the constructor takes, not the message."""
+        return self.__class__, (self.instance_id,)
+
+
+class IHELBException(IHAWSException):
+    """Elastic Load Balancing (ELBv2) related InfraHouse exception"""
+
+
+class IHELBListenerRuleNotFound(IHELBException, _NotFoundClientError):
+    """ELBv2 doesn't know the listener rule.
+
+    ``DescribeRules`` says so with ``RuleNotFoundException``, whose code is ``RuleNotFound``; should it return an
+    empty ``Rules`` list instead, that raises this too. It is that ``ClientError``: ``response["Error"]["Code"]`` is
+    ``RuleNotFound``, chained to ELBv2's error when there was one.
+
+    :param rule_arn: ARN of the listener rule.
+    :param error: The ``RuleNotFound`` error ELBv2 returned, or ``None`` when it returned no rule.
+    """
+
+    ERROR_CODE = "RuleNotFound"
+    OPERATION_NAME = "DescribeRules"
+
+    def __init__(self, rule_arn: str, error: Optional[ClientError] = None):
+        super().__init__(f"Listener rule {rule_arn} doesn't exist.", error)
+        self.rule_arn = rule_arn
+
+    def __reduce__(self) -> Tuple[Callable[..., IHELBListenerRuleNotFound], tuple]:
+        """Pickle as this class, not as the plain ``ClientError`` that ``ClientError.__reduce__`` gives."""
+        return self.__class__, (self.rule_arn, self.original_error)
+
+
+class IHECRException(IHAWSException):
+    """ECR related InfraHouse exception"""
+
+
+class IHECRRepositoryNotFound(IHECRException, _NotFoundClientError):
+    """ECR doesn't know the repository.
+
+    ``DescribeRepositories`` says so with ``RepositoryNotFoundException``; should it return an empty
+    ``repositories`` list instead, that raises this too. It is that ``ClientError``: ``response["Error"]["Code"]``
+    is ``RepositoryNotFoundException``, chained to ECR's error when there was one.
+
+    :param repository_name: Name of the repository.
+    :param error: The ``RepositoryNotFoundException`` error ECR returned, or ``None`` when it returned no repository.
+    """
+
+    ERROR_CODE = "RepositoryNotFoundException"
+    OPERATION_NAME = "DescribeRepositories"
+
+    def __init__(self, repository_name: str, error: Optional[ClientError] = None):
+        super().__init__(f"ECR repository {repository_name} doesn't exist in this account and region.", error)
+        self.repository_name = repository_name
+
+    def __reduce__(self) -> Tuple[Callable[..., IHECRRepositoryNotFound], tuple]:
+        """Pickle as this class, not as the plain ``ClientError`` that ``ClientError.__reduce__`` gives."""
+        return self.__class__, (self.repository_name, self.original_error)
+
+
+class IHECRImageNotFound(IHECRException, _NotFoundClientError):
+    """The ECR repository has no image with the tag or digest.
+
+    ``BatchGetImage`` doesn't raise for a missing image: it returns no image, with failure code ``ImageNotFound``.
+    This is the ``ClientError`` ECR's other image APIs return for a missing image: ``response["Error"]["Code"]`` is
+    ``ImageNotFoundException``, so callers that already handle that error handle this the same way.
+
+    :param repository_name: Name of the repository.
+    :param image_id: The image's ``imageIds`` element: ``{"imageTag": ...}`` or ``{"imageDigest": ...}``.
+    :param error: The ``ImageNotFoundException`` error ECR returned, or ``None`` when it returned no image.
+    """
+
+    ERROR_CODE = "ImageNotFoundException"
+    OPERATION_NAME = "BatchGetImage"
+
+    def __init__(self, repository_name: str, image_id: Dict[str, str], error: Optional[ClientError] = None):
+        reference = ", ".join(f"{key} {value}" for key, value in image_id.items())
+        super().__init__(f"ECR repository {repository_name} has no image with {reference}.", error)
+        self.repository_name = repository_name
+        self.image_id = dict(image_id)
+
+    def __reduce__(self) -> Tuple[Callable[..., IHECRImageNotFound], tuple]:
+        """Pickle as this class, not as the plain ``ClientError`` that ``ClientError.__reduce__`` gives."""
+        return self.__class__, (self.repository_name, self.image_id, self.original_error)
 
 
 class IHDynamoDBException(IHAWSException):
