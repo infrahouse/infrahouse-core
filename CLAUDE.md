@@ -66,6 +66,13 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   (`ELBLoadBalancer`, `ELBTargetGroup`, `ELBListener`, `ELBListenerRule`), each identified by its full ARN.
   A listener's default rule can't be deleted on its own, so `ELBListenerRule.delete()` logs that and does nothing;
   the rule goes with its listener, and `exists` reports `True` for it until then (`is_default` tells it apart)
+- `security_group.py` - `SecurityGroup(group_id)`. `network_interfaces` lists the group's `NetworkInterface`s
+  (`describe_network_interfaces`, filter `group-id`) and `referencing_group_ids` the other groups whose inbound or
+  outbound rules name it. On `DependencyViolation`, `delete()` raises `IHSecurityGroupInUse`, which names both; it
+  still is that `ClientError` (code `DependencyViolation`, `Message` replaced by the clearer one), chained to it.
+  `delete(remove_orphaned_lambda_enis=True)` then deletes the interfaces deleted Lambda functions left behind
+  (`available`, no attachment, description `AWS Lambda VPC ENI...`) and tries once more; `in-use` interfaces are
+  never touched. EC2 doesn't model its error codes in botocore: its codes come from the EC2 API reference
 - `route53/zone.py` - Route53 zone and DNS record management
 - `config.py` - AWS config file parsing
 
