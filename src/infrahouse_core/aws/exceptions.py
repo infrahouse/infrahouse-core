@@ -293,6 +293,41 @@ class IHCognitoUserPoolDeletionProtected(IHCognitoException):
         return self.__class__, (self.user_pool_id,)
 
 
+class IHRDSException(IHAWSException):
+    """RDS related InfraHouse exception"""
+
+
+class IHRDSDBSubnetGroupInUse(IHRDSException, ClientError):
+    """An RDS DB subnet group can't be deleted because a DB instance or cluster still uses it.
+
+    Raised instead of the ``InvalidDBSubnetGroupStateFault`` ``ClientError`` that ``DeleteDBSubnetGroup`` returned,
+    and chained to it. It still is that ``ClientError``: ``response["Error"]["Code"]`` is
+    ``InvalidDBSubnetGroupStateFault`` and ``operation_name`` is the original one, so callers that catch
+    ``ClientError`` or check the code keep working. ``response["Error"]["Message"]`` is :attr:`message`, which names
+    the group. RDS releases the group once the instances and clusters in it are deleted, so deleting it again then
+    may succeed.
+
+    :param db_subnet_group_name: Name of the DB subnet group.
+    :param error: The ``InvalidDBSubnetGroupStateFault`` error ``DeleteDBSubnetGroup`` returned.
+    """
+
+    def __init__(self, db_subnet_group_name: str, error: ClientError):
+        message = (
+            f"DB subnet group {db_subnet_group_name} is in use: a DB instance or cluster still uses it, "
+            "so RDS can't delete it. Delete it again once the instances and clusters in it are deleted."
+        )
+        response = dict(error.response)
+        response["Error"] = {**error.response.get("Error", {}), "Message": message}
+        super().__init__(response, error.operation_name)
+        self.message = message
+        self.original_error = error
+        self.db_subnet_group_name = db_subnet_group_name
+
+    def __reduce__(self) -> Tuple[Callable[..., IHRDSDBSubnetGroupInUse], tuple]:
+        """Pickle as this class, not as the plain ``ClientError`` that ``ClientError.__reduce__`` gives."""
+        return self.__class__, (self.db_subnet_group_name, self.original_error)
+
+
 class IHDynamoDBException(IHAWSException):
     """DynamoDB related InfraHouse exception"""
 
