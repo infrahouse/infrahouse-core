@@ -30,7 +30,9 @@ def aws_error() -> Callable[[str, str], ClientError]:
                 aws_secret_access_key="testing",
             )
         client = clients[service_name]
-        code = client.meta.service_model.shape_for(shape_name).metadata["error"]["code"]
+        # ``error_code`` is the modeled code, or the shape name when the model gives none (EFS and other
+        # rest-json services), the same code botocore maps the exception class from.
+        code = client.meta.service_model.shape_for(shape_name).error_code
         exception_class = getattr(client.exceptions, shape_name)
         return exception_class({"Error": {"Code": code, "Message": "test"}}, "test_operation")
 
