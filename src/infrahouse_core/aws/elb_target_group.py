@@ -38,7 +38,8 @@ class ELBTargetGroup(AWSResource):
     def exists(self) -> bool:
         """Return ``True`` if the target group exists.
 
-        Returns ``False`` if the API raises ``TargetGroupNotFoundException``.
+        Returns ``False`` if the API raises ``TargetGroupNotFoundException``
+        (error code ``TargetGroupNotFound``).
         """
         try:
             self._client.describe_target_groups(
@@ -46,7 +47,7 @@ class ELBTargetGroup(AWSResource):
             )
             return True
         except ClientError as err:
-            if err.response["Error"]["Code"] == "TargetGroupNotFoundException":
+            if err.response["Error"]["Code"] == "TargetGroupNotFound":
                 return False
             raise
 
@@ -61,7 +62,7 @@ class ELBTargetGroup(AWSResource):
             self._client.delete_target_group(TargetGroupArn=self._resource_id)
             LOG.info("Deleted target group %s", self._resource_id)
         except ClientError as err:
-            if err.response["Error"]["Code"] == "TargetGroupNotFoundException":
+            if err.response["Error"]["Code"] == "TargetGroupNotFound":
                 LOG.info("Target group %s does not exist.", self._resource_id)
             else:
                 raise
