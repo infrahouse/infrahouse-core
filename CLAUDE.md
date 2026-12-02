@@ -80,7 +80,10 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   removed (`removed_network_interface_ids`); waiting and trying again is the caller's. A lookup that fails
   (`ClientError` or `BotoCoreError`) is named in the message, never raised in place of the in-use error.
   EC2 doesn't model its error codes in botocore: its codes come from the EC2 API reference
-- `route53/zone.py` - Route53 zone and DNS record management
+- `route53/zone.py` - Route53 zone and DNS record management. A records are round-robin: `add_record()` appends
+  an IP and `delete_record()` removes one. Neither writes a value twice, and both drop duplicates older versions
+  wrote; `delete_record()` removes every copy of the IP and DELETEs the record when none is left, with the values
+  and TTL as Route53 holds them (one read), since Route53 rejects a DELETE that doesn't match
 - `config.py` - AWS config file parsing
 
 ### General Utilities
