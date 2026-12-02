@@ -6,6 +6,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from infrahouse_core.aws.ec2_instance import EC2Instance
+from infrahouse_core.aws.exceptions import IHEC2InstanceNotFound
 from infrahouse_core.logging import setup_logging
 
 LOG = logging.getLogger()
@@ -107,6 +108,18 @@ def test_send_command_raises_on_shutting_down_instance(ec2_instance, monkeypatch
     ec2_instance._ec2_client = mock_ec2
 
     with pytest.raises(RuntimeError, match="shutting-down"):
+        ec2_instance._send_command("echo hello")
+
+    assert ec2_instance._ssm_client.send_command.call_count == 1
+
+
+def test_send_command_raises_not_found_on_purged_instance(ec2_instance):
+    """_send_command names the problem when EC2 no longer lists the instance (issue #103), not IndexError."""
+    error_response = {"Error": {"Code": "InvalidInstanceId", "Message": "Instance not ready"}}
+    ec2_instance._ssm_client.send_command.side_effect = ClientError(error_response, "send_command")
+    ec2_instance._ec2_client.describe_instances.return_value = {"Reservations": []}
+
+    with pytest.raises(IHEC2InstanceNotFound, match="not known to EC2"):
         ec2_instance._send_command("echo hello")
 
     assert ec2_instance._ssm_client.send_command.call_count == 1
