@@ -36,7 +36,8 @@ def test_aws_default_region_wins_with_and_without_login(aws_config, oidc, browse
     after_login, warm, sts_hosts = regions_with_and_without_login(aws_config, oidc, fake_aws, None)
 
     assert after_login == warm == ENVIRONMENT_REGION
-    # Each call checked the identity in that region too: the failed try, the one after the login, the warm one.
+    # The call after the login and the warm call each checked the identity in that region. The first try failed
+    # while botocore resolved credentials (no SSO token yet), so it sent nothing to STS.
     assert sts_hosts == [f"sts.{ENVIRONMENT_REGION}.amazonaws.com"] * 2
 
 
