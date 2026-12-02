@@ -56,7 +56,11 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   returns the session itself and raises `ValueError` for another region; `get_client()` / `get_resource()` honour
   `region`. `_RoleAssumption` makes the call for both and logs a refusal as one line
   (`Failed to assume role <ARN>: <code>: <message>`) before re-raising
-- `asg.py` / `asg_instance.py` - AutoScaling Group and instance lifecycle management
+- `asg.py` / `asg_instance.py` - AutoScaling Group and instance lifecycle management. Auto Scaling has no not-found
+  error: for a group or instance it doesn't list it returns an empty list. `ASG.instances` / `tags` / `launch_tags`
+  then raise `IHASGNotFound` (`exists` is `False`), and `ASGInstance.lifecycle_state` raises `IHASGInstanceNotFound`,
+  never `None` or an invented state. Neither is a `ClientError`. `OrchestratorRaftCluster.nodes` skips (and logs) an
+  instance whose `lifecycle_state` raises it; `RegistrationTokenSender` gives it no token
 - `ec2_instance.py` - EC2 instance wrapper with SSM command execution support. When EC2 doesn't know the instance
   (`InvalidInstanceID.NotFound`, or, for one purged after termination, `describe_instances` returning no
   reservation), the properties that read the description raise `IHEC2InstanceNotFound` and `exists` is `False`.
@@ -74,7 +78,12 @@ The library is organized into two main areas under `src/infrahouse_core/`:
 - `elb_load_balancer.py` / `elb_target_group.py` / `elb_listener.py` / `elb_listener_rule.py` - ELBv2 resources
   (`ELBLoadBalancer`, `ELBTargetGroup`, `ELBListener`, `ELBListenerRule`), each identified by its full ARN.
   A listener's default rule can't be deleted on its own, so `ELBListenerRule.delete()` logs that and does nothing;
-  the rule goes with its listener, and `exists` reports `True` for it until then (`is_default` tells it apart)
+  the rule goes with its listener, and `exists` reports `True` for it until then (`is_default` tells it apart).
+  `is_default` raises `IHELBListenerRuleNotFound` (a `ClientError`, code `RuleNotFound`) for a rule that is gone
+- `ecr_repository.py` - `ECRRepository` and `ECRImage`. `repository_uri` raises `IHECRRepositoryNotFound` (code
+  `RepositoryNotFoundException`), `ECRImage.tag_image()` raises `IHECRImageNotFound` (code `ImageNotFoundException`)
+  when `batch_get_image` returns no image, or `IHECRException` naming the failures when it is for another reason
+  (e.g. `KmsError`). `ECRImage.tags` / `digest` return `[]` / `None` for a missing image, as before
 - `security_group.py` - `SecurityGroup(group_id)`. `network_interfaces` lists the group's `NetworkInterface`s
   (`describe_network_interfaces`, filter `group-id`) and `referencing_group_ids` the other groups whose inbound or
   outbound rules name it. On `DependencyViolation`, `delete()` raises `IHSecurityGroupInUse`, which names both; it
@@ -113,6 +122,12 @@ The library is organized into two main areas under `src/infrahouse_core/`:
 - All AWS resource classes implement an `exists` property and idempotent `delete()` method (see `base.AWSResource` for the interface contract)
 - `delete()` methods use try/except (EAFP), not check-then-act, to avoid TOCTOU race conditions
 - Properties use `cached_property_with_ttl` for time-limited caching of API responses
+- A lookup never raises `IndexError` on an empty AWS list: it raises a named not-found error from
+  `aws/exceptions.py`, under a per-service base class (`IHEC2Exception`, `IHAutoScalingException`, `IHELBException`,
+  `IHECRException`, ...). Where the service has its own not-found error for that API, the named error also is that
+  `ClientError` (same code, chained to AWS's error when there was one; for an empty list, the code from botocore's
+  model and the operation that returned it), so callers that handle AWS's code keep working. `exists` returns
+  `False` and `delete()` stays a no-op for an empty list too
 - Tests use `unittest.mock` to patch AWS API calls
 - AWS error codes come from botocore's service model, not from exception class names: query-protocol services
   (ELBv2, SNS, ...) return `ListenerNotFound` / `NotFound`, not `ListenerNotFoundException` / `NotFoundException`.

@@ -291,7 +291,8 @@ successful registration so that no later delivery is accepted.
     # The sender, while the instance waits in its launch lifecycle hook.
     sender = RegistrationTokenSender(EC2Instance(instance_id), account_id, region)
     sender.request_key(send_timeout=240)
-    sender.ensure_pending_wait(asg_instance.lifecycle_state)  # no job can have run on it yet
+    # no job can have run on it yet; IHASGInstanceNotFound if Auto Scaling doesn't list it
+    sender.ensure_pending_wait(asg_instance.lifecycle_state)
     # ... check that GitHub doesn't list the runner, then mint the registration token ...
     sender.deliver(registration_token)  # only to the key request_key() verified, once
 
