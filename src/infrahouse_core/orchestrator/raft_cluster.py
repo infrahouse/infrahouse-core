@@ -3,6 +3,7 @@
 from logging import getLogger
 
 from infrahouse_core.aws.asg import ASG
+from infrahouse_core.aws.exceptions import IHASGInstanceNotFound
 from infrahouse_core.orchestrator.exceptions import (
     IHRaftLeaderNotFound,
     IHRaftPeerError,
@@ -79,18 +80,27 @@ class OrchestratorRaftCluster:
 
         Instances in early lifecycle states (``Pending``, ``Pending:Wait``, etc.)
         are excluded because they have no SSM agent or Orchestrator running yet.
+        An instance that leaves the group between the listing and the lifecycle
+        state read (Auto Scaling no longer lists it) is excluded too, and logged.
 
         :rtype: list[OrchestratorRaftNode]
         """
-        return [
-            OrchestratorRaftNode(
-                instance,
-                http_port=self._http_port,
-                raft_port=self._raft_port,
-            )
-            for instance in self._asg.instances
-            if instance.lifecycle_state not in self._SKIP_LIFECYCLE_STATES
-        ]
+        nodes = []
+        for instance in self._asg.instances:
+            try:
+                lifecycle_state = instance.lifecycle_state
+            except IHASGInstanceNotFound as err:
+                LOG.warning("Skipping an instance that left %s: %s", self._asg_name, err)
+                continue
+            if lifecycle_state not in self._SKIP_LIFECYCLE_STATES:
+                nodes.append(
+                    OrchestratorRaftNode(
+                        instance,
+                        http_port=self._http_port,
+                        raft_port=self._raft_port,
+                    )
+                )
+        return nodes
 
     def _node_lookup(self, nodes):
         """Build a dict mapping both private_ip and hostname to each node.

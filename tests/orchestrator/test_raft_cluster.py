@@ -1,10 +1,13 @@
 """Tests for OrchestratorRaftCluster."""
 
+import logging
 from unittest import mock
 
 import pytest
+from botocore.exceptions import ClientError
 
 from infrahouse_core.aws.asg import ASG
+from infrahouse_core.aws.exceptions import IHASGInstanceNotFound
 from infrahouse_core.orchestrator.exceptions import (
     IHRaftLeaderNotFound,
     IHRaftPeerError,
@@ -54,6 +57,42 @@ def test_nodes_skips_pending_instances():
         assert len(nodes) == 2
         hostnames = {n.hostname for n in nodes}
         assert hostnames == {"ip-10-1-1-1", "ip-10-1-1-3"}
+
+
+def _left_group(private_ip, hostname, error):
+    """A mock ASGInstance whose lifecycle_state raises ``error``: it left the group after the listing."""
+    inst = _mock_asg_instance(private_ip, hostname)
+    type(inst).lifecycle_state = mock.PropertyMock(side_effect=error)
+    return inst
+
+
+def test_nodes_skips_instance_that_left_the_group(caplog):
+    """An instance Auto Scaling no longer lists is skipped and logged; the others are still nodes (issue #177)."""
+    cluster = OrchestratorRaftCluster("my-asg", region="us-east-1")
+    instances = [
+        _mock_asg_instance("10.1.1.1", "ip-10-1-1-1"),
+        _left_group("10.1.1.2", "ip-10-1-1-2", IHASGInstanceNotFound("i-0123456789abcdef0")),
+        _mock_asg_instance("10.1.1.3", "ip-10-1-1-3"),
+    ]
+    with mock.patch.object(OrchestratorRaftCluster, "_asg", new_callable=mock.PropertyMock) as mock_asg:
+        mock_asg.return_value.instances = instances
+        with caplog.at_level(logging.INFO, logger="infrahouse_core.orchestrator.raft_cluster"):
+            nodes = cluster.nodes
+    assert [node.instance for node in nodes] == [instances[0], instances[2]]
+    [record] = [record for record in caplog.records if "i-0123456789abcdef0" in record.getMessage()]
+    assert record.levelno in (logging.INFO, logging.WARNING)
+
+
+def test_nodes_passes_other_errors_through():
+    """Any other error reading the lifecycle state isn't taken for an instance that left: it is raised."""
+    cluster = OrchestratorRaftCluster("my-asg", region="us-east-1")
+    error = ClientError({"Error": {"Code": "Throttling", "Message": "Rate exceeded"}}, "DescribeAutoScalingInstances")
+    instances = [_left_group("10.1.1.2", "ip-10-1-1-2", error)]
+    with mock.patch.object(OrchestratorRaftCluster, "_asg", new_callable=mock.PropertyMock) as mock_asg:
+        mock_asg.return_value.instances = instances
+        with pytest.raises(ClientError) as exc_info:
+            _ = cluster.nodes
+    assert exc_info.value is error
 
 
 def test_leader_found():
