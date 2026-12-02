@@ -324,6 +324,14 @@ infrahouse\_core.aws.rds\_cluster module
    :undoc-members:
    :show-inheritance:
 
+infrahouse\_core.aws.rds\_db\_subnet\_group module
+--------------------------------------------------
+
+.. automodule:: infrahouse_core.aws.rds_db_subnet_group
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 infrahouse\_core.aws.rds\_instance module
 -----------------------------------------
 

@@ -78,6 +78,10 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   `InvalidParameterException` for a protected pool, so an `InvalidParameterException` from a delete is explained by
   describing the pool again (a failed lookup is logged and the original error raised). `deletion_protection` /
   `domains` raise `IHCognitoUserPoolNotFound` (a `ClientError`, code `ResourceNotFoundException`)
+- `rds_db_subnet_group.py` - `RDSDBSubnetGroup(db_subnet_group_name)`, the name after `subgrp:` in the ARN. While a
+  DB instance or cluster uses the group, `delete()` raises `IHRDSDBSubnetGroupInUse` (under `IHRDSException`), which
+  still is RDS's `InvalidDBSubnetGroupStateFault` `ClientError`, chained to it: delete again once they are gone.
+  `exists` is `False` on `DBSubnetGroupNotFoundFault` or an empty list, and `delete()` is a no-op then
 - `dynamodb.py` - DynamoDB table wrapper with distributed lock support
 - `efs_file_system.py` - `EFSFileSystem(file_system_id)`, the ID from a `file-system/fs-...` ARN. `delete()` goes in
   the order EFS requires: access points, then mount targets, then a poll (module-level `monotonic` / `sleep`, patched
