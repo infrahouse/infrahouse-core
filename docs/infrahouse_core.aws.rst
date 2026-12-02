@@ -92,6 +92,14 @@ infrahouse\_core.aws.cloudwatch\_log\_group module
    :undoc-members:
    :show-inheritance:
 
+infrahouse\_core.aws.cognito\_user\_pool module
+-----------------------------------------------
+
+.. automodule:: infrahouse_core.aws.cognito_user_pool
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 infrahouse\_core.aws.ecr\_repository module
 -------------------------------------------
 
