@@ -362,6 +362,7 @@ from infrahouse_core.aws.ec2_instance import EC2Instance  # noqa: E402
 from infrahouse_core.aws.ecr_repository import ECRImage, ECRRepository  # noqa: E402
 from infrahouse_core.aws.ecs_service import ECSService  # noqa: E402
 from infrahouse_core.aws.ecs_task_definition import ECSTaskDefinition  # noqa: E402
+from infrahouse_core.aws.efs_file_system import EFSFileSystem  # noqa: E402
 from infrahouse_core.aws.elastic_ip import ElasticIP  # noqa: E402
 from infrahouse_core.aws.elasticache_cluster import ElastiCacheCluster  # noqa: E402
 from infrahouse_core.aws.elb_listener import ELBListener  # noqa: E402
@@ -413,6 +414,7 @@ __all__ = [
     "ECRRepository",
     "ECSService",
     "ECSTaskDefinition",
+    "EFSFileSystem",
     "ElasticIP",
     "ElastiCacheCluster",
     "ELBListener",
