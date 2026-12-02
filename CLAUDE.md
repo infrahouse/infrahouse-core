@@ -87,6 +87,8 @@ The library is organized into two main areas under `src/infrahouse_core/`:
 - `delete()` methods use try/except (EAFP), not check-then-act, to avoid TOCTOU race conditions
 - Properties use `cached_property_with_ttl` for time-limited caching of API responses
 - Tests use `unittest.mock` to patch AWS API calls
-- AWS error codes come from botocore's service model, not from exception class names: ELBv2 (query protocol)
-  returns `ListenerNotFound`, not `ListenerNotFoundException`. Tests build modeled ELBv2 errors with the
-  `elbv2_error` fixture (`tests/aws/conftest.py`), which reads the code from the model
+- AWS error codes come from botocore's service model, not from exception class names: query-protocol services
+  (ELBv2, SNS, ...) return `ListenerNotFound` / `NotFound`, not `ListenerNotFoundException` / `NotFoundException`.
+  Tests build modeled errors with the `aws_error(service, shape)` fixture (`elbv2_error(shape)` for ELBv2) in
+  `tests/aws/conftest.py`, which reads the code from the model. `tests/aws/test_error_codes.py` walks every module
+  under `aws/` and fails when a compared code is an exception's name but the model gives it a different code
