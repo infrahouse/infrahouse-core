@@ -50,7 +50,12 @@ make docs
 The library is organized into two main areas under `src/infrahouse_core/`:
 
 ### AWS Module (`aws/`)
-- `__init__.py` - AWS session management, SSO login, role assumption, credential handling
+- `__init__.py` - AWS session management, SSO login, role assumption, credential handling. `get_session()`,
+  `get_client()`, `get_resource()` and `assume_role()` take `session=`: with `role_arn`, that session's credentials
+  call `sts:AssumeRole` (role chaining; `region` defaults to the session's). Without `role_arn`, `get_session()`
+  returns the session itself and raises `ValueError` for another region; `get_client()` / `get_resource()` honour
+  `region`. `_RoleAssumption` makes the call for both and logs a refusal as one line
+  (`Failed to assume role <ARN>: <code>: <message>`) before re-raising
 - `asg.py` / `asg_instance.py` - AutoScaling Group and instance lifecycle management
 - `ec2_instance.py` - EC2 instance wrapper with SSM command execution support. When EC2 doesn't know the instance
   (`InvalidInstanceID.NotFound`, or, for one purged after termination, `describe_instances` returning no
