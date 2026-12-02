@@ -9,6 +9,7 @@ from cached_property import cached_property_with_ttl
 
 from infrahouse_core.aws import get_client
 from infrahouse_core.aws.ec2_instance import EC2Instance
+from infrahouse_core.aws.exceptions import IHASGInstanceNotFound
 
 LOG = getLogger(__name__)
 
@@ -29,6 +30,8 @@ class ASGInstance(EC2Instance):
         :return: Lifecycle state of the instance.
             See https://docs.aws.amazon.com/autoscaling/ec2/userguide/ec2-auto-scaling-lifecycle.html
             for possible values.
+        :raise IHASGInstanceNotFound: when Auto Scaling doesn't list the instance: it was detached, was never in
+            an Auto Scaling group, or was terminated long enough ago that Auto Scaling no longer lists it.
         """
         return self._describe_auto_scaling_instance["LifecycleState"]
 
@@ -80,11 +83,20 @@ class ASGInstance(EC2Instance):
         return self._autoscaling_client_instance
 
     @cached_property_with_ttl(ttl=10)
-    def _describe_auto_scaling_instance(self):
-        return self._autoscaling_client.describe_auto_scaling_instances(
+    def _describe_auto_scaling_instance(self) -> dict:
+        """
+        Describe the instance as Auto Scaling sees it.
+
+        Only a description is cached: when this raises, nothing is stored and the next read asks Auto Scaling again.
+
+        :return: The instance's element of ``AutoScalingInstances`` from ``describe_auto_scaling_instances``.
+        :raise IHASGInstanceNotFound: when the response lists no instance.
+        """
+        instances = self._autoscaling_client.describe_auto_scaling_instances(
             InstanceIds=[
                 self.instance_id,
             ],
-        )[
-            "AutoScalingInstances"
-        ][0]
+        )["AutoScalingInstances"]
+        if not instances:
+            raise IHASGInstanceNotFound(self.instance_id)
+        return instances[0]
