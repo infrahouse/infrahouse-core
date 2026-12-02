@@ -215,30 +215,35 @@ class IHECRRepositoryNotFound(IHECRException, _NotFoundClientError):
         return self.__class__, (self.repository_name, self.original_error)
 
 
-class IHECRImageNotFound(IHECRException, _NotFoundClientError):
+class IHECRImageNotFound(IHECRException):
     """The ECR repository has no image with the tag or digest.
 
-    ``BatchGetImage`` doesn't raise for a missing image: it returns no image, with failure code ``ImageNotFound``.
-    This is the ``ClientError`` ECR's other image APIs return for a missing image: ``response["Error"]["Code"]`` is
-    ``ImageNotFoundException``, so callers that already handle that error handle this the same way.
+    ``BatchGetImage`` has no not-found error: for a missing image it returns no image, with failure code
+    ``ImageNotFound`` in ``failures``. So this is not a ``ClientError``. The message names the operation and the
+    failure code.
 
     :param repository_name: Name of the repository.
     :param image_id: The image's ``imageIds`` element: ``{"imageTag": ...}`` or ``{"imageDigest": ...}``.
-    :param error: The ``ImageNotFoundException`` error ECR returned, or ``None`` when it returned no image.
+    :param failure_code: The ``failureCode`` ``BatchGetImage`` gave for the image, if it gave one.
     """
 
-    ERROR_CODE = "ImageNotFoundException"
     OPERATION_NAME = "BatchGetImage"
 
-    def __init__(self, repository_name: str, image_id: Dict[str, str], error: Optional[ClientError] = None):
+    def __init__(self, repository_name: str, image_id: Dict[str, str], failure_code: Optional[str] = None):
         reference = ", ".join(f"{key} {value}" for key, value in image_id.items())
-        super().__init__(f"ECR repository {repository_name} has no image with {reference}.", error)
+        self.message = f"ECR repository {repository_name} has no image with {reference}: " + (
+            f"{self.OPERATION_NAME} returned no image: {failure_code}"
+            if failure_code
+            else f"{self.OPERATION_NAME} returned no image"
+        )
+        super().__init__(self.message)
         self.repository_name = repository_name
         self.image_id = dict(image_id)
+        self.failure_code = failure_code
 
     def __reduce__(self) -> Tuple[Callable[..., IHECRImageNotFound], tuple]:
-        """Pickle as this class, not as the plain ``ClientError`` that ``ClientError.__reduce__`` gives."""
-        return self.__class__, (self.repository_name, self.image_id, self.original_error)
+        """Pickle with the constructor's arguments, not the message."""
+        return self.__class__, (self.repository_name, self.image_id, self.failure_code)
 
 
 class IHDynamoDBException(IHAWSException):

@@ -109,8 +109,8 @@ class ECRImage:
         same manifest, ``ImageAlreadyExistsException`` is caught silently.
 
         :param tag: The tag to apply.
-        :raises IHECRImageNotFound: If the repository has no such image. It is a ``ClientError`` with error code
-            ``ImageNotFoundException``.
+        :raises IHECRImageNotFound: If the repository has no such image: ``batch_get_image`` returns no image, with
+            no failure other than ``ImageNotFound``.
         :raises IHECRException: If ``batch_get_image`` returns no image for another reason (e.g. ``KmsError``),
             which it names.
         :raises ClientError: On AWS API errors (except ``ImageAlreadyExistsException``).
@@ -154,7 +154,9 @@ class ECRImage:
         """
         other_failures = [failure for failure in failures if failure.get("failureCode") != _IMAGE_NOT_FOUND_FAILURE]
         if not other_failures:
-            raise IHECRImageNotFound(self._repository_name, self.image_id)
+            raise IHECRImageNotFound(
+                self._repository_name, self.image_id, _IMAGE_NOT_FOUND_FAILURE if failures else None
+            )
         reasons = "; ".join(f"{failure.get('failureCode')}: {failure.get('failureReason')}" for failure in failures)
         raise IHECRException(f"BatchGetImage returned no image {self.image_id} from {self._repository_name}: {reasons}")
 

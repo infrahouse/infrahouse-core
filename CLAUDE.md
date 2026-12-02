@@ -81,9 +81,10 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   the rule goes with its listener, and `exists` reports `True` for it until then (`is_default` tells it apart).
   `is_default` raises `IHELBListenerRuleNotFound` (a `ClientError`, code `RuleNotFound`) for a rule that is gone
 - `ecr_repository.py` - `ECRRepository` and `ECRImage`. `repository_uri` raises `IHECRRepositoryNotFound` (code
-  `RepositoryNotFoundException`), `ECRImage.tag_image()` raises `IHECRImageNotFound` (code `ImageNotFoundException`)
-  when `batch_get_image` returns no image, or `IHECRException` naming the failures when it is for another reason
-  (e.g. `KmsError`). `ECRImage.tags` / `digest` return `[]` / `None` for a missing image, as before
+  `RepositoryNotFoundException`). `batch_get_image` has no not-found error: when it returns no image,
+  `ECRImage.tag_image()` raises `IHECRImageNotFound` (not a `ClientError`; failure code `ImageNotFound` or none), or
+  `IHECRException` naming the failures for another reason (e.g. `KmsError`). `ECRImage.tags` / `digest` return
+  `[]` / `None` for a missing image, as before
 - `security_group.py` - `SecurityGroup(group_id)`. `network_interfaces` lists the group's `NetworkInterface`s
   (`describe_network_interfaces`, filter `group-id`) and `referencing_group_ids` the other groups whose inbound or
   outbound rules name it. On `DependencyViolation`, `delete()` raises `IHSecurityGroupInUse`, which names both; it

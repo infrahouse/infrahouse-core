@@ -91,12 +91,12 @@ def test_exists_is_true_for_a_described_repository():
 
 
 @pytest.mark.parametrize(
-    "failures",
-    [[], [_failure("ImageNotFound", "Requested image not found")]],
+    "failures, failure_code",
+    [([], None), ([_failure("ImageNotFound", "Requested image not found")], "ImageNotFound")],
     ids=["no-failures", "image-not-found"],
 )
-def test_tag_image_raises_not_found_for_no_images(failures):
-    """No image in the response: the error names the image, the repository and the operation; nothing is put."""
+def test_tag_image_raises_not_found_for_no_images(failures, failure_code):
+    """No image in the response: the error names the image, the repository, the operation and the failure code."""
     client = mock.MagicMock()
     client.batch_get_image.return_value = {"images": [], "failures": failures}
     with pytest.raises(IHECRImageNotFound) as exc_info:
@@ -104,9 +104,12 @@ def test_tag_image_raises_not_found_for_no_images(failures):
     error = exc_info.value
     assert error.repository_name == REPO_NAME
     assert error.image_id == {"imageTag": TAG}
-    assert error.response["Error"]["Code"] == "ImageNotFoundException"
-    assert error.operation_name == "BatchGetImage"
-    assert REPO_NAME in str(error) and TAG in str(error)
+    assert error.failure_code == failure_code
+    message = str(error)
+    assert REPO_NAME in message and TAG in message
+    assert "BatchGetImage returned no image" in message
+    if failure_code:
+        assert message.endswith(f": {failure_code}")
     client.put_image.assert_not_called()
 
 
@@ -157,12 +160,20 @@ def test_tags_and_digest_pass_other_errors_through(attribute):
 # -- the exceptions ----------------------------------------------------------------------------
 
 
-def test_not_found_error_hierarchy():
-    """ECR errors, and the ClientErrors that callers handling ECR's not-found codes already catch."""
-    for error in (IHECRRepositoryNotFound(REPO_NAME), IHECRImageNotFound(REPO_NAME, {"imageTag": TAG})):
-        assert isinstance(error, IHECRException)
-        assert isinstance(error, IHAWSException)
-        assert isinstance(error, ClientError)
+def test_repository_not_found_error_hierarchy():
+    """An ECR error, and the ClientError callers that handle RepositoryNotFoundException already catch."""
+    error = IHECRRepositoryNotFound(REPO_NAME)
+    assert isinstance(error, IHECRException)
+    assert isinstance(error, IHAWSException)
+    assert isinstance(error, ClientError)
+
+
+def test_image_not_found_error_hierarchy():
+    """An ECR error, not a ClientError: BatchGetImage has no not-found error for callers to handle."""
+    error = IHECRImageNotFound(REPO_NAME, {"imageTag": TAG}, "ImageNotFound")
+    assert isinstance(error, IHECRException)
+    assert isinstance(error, IHAWSException)
+    assert not isinstance(error, ClientError)
 
 
 @pytest.mark.parametrize(
@@ -175,15 +186,26 @@ def test_not_found_error_hierarchy():
                 {"Error": {"Code": "RepositoryNotFoundException", "Message": "not found"}}, "DescribeRepositories"
             ),
         ),
-        IHECRImageNotFound(REPO_NAME, {"imageDigest": "sha256:abc"}),
     ],
-    ids=["repository-empty-list", "repository-not-found", "image"],
+    ids=["empty-list", "repository-not-found"],
 )
-def test_not_found_errors_pickle(error):
-    """The errors pickle as themselves, not as plain ClientErrors."""
+def test_repository_not_found_error_pickles(error):
+    """The error pickles as itself, not as a plain ClientError."""
     copy = pickle.loads(pickle.dumps(error))
     assert type(copy) is type(error)
     assert copy.repository_name == REPO_NAME
     assert copy.response == error.response
     assert copy.operation_name == error.operation_name
+    assert str(copy) == str(error)
+
+
+@pytest.mark.parametrize("failure_code", [None, "ImageNotFound"])
+def test_image_not_found_error_pickles(failure_code):
+    """The error pickles as itself, with the constructor's arguments."""
+    error = IHECRImageNotFound(REPO_NAME, {"imageDigest": "sha256:abc"}, failure_code)
+    copy = pickle.loads(pickle.dumps(error))
+    assert type(copy) is IHECRImageNotFound
+    assert copy.repository_name == REPO_NAME
+    assert copy.image_id == {"imageDigest": "sha256:abc"}
+    assert copy.failure_code == failure_code
     assert str(copy) == str(error)
