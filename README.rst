@@ -40,7 +40,7 @@ Lightweight Python library with AWS and other general purpose classes.
 Requirements
 ------------
 
-* Python 3.10+
+* Python 3.11+
 * Linux or macOS (Windows is not supported)
 
 Installation

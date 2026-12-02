@@ -153,7 +153,7 @@ Remember: Your role is to be a thoughtful critic who ensures library code not on
 
 **Special Considerations for InfraHouse Python Libraries**:
 - Libraries should be reusable across multiple projects
-- Support Python 3.10, 3.11, 3.12, 3.13
+- Support Python 3.11, 3.12, 3.13
 - Include comprehensive docstrings (reStructuredText format)
 - Export all useful classes and functions in `__init__.py`
 - Handle AWS SSO authentication with browser-based flow
