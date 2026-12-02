@@ -13,6 +13,7 @@ import boto3
 from botocore.exceptions import ClientError
 
 from infrahouse_core.aws.base import AWSResource
+from infrahouse_core.aws.exceptions import IHELBListenerRuleNotFound
 
 LOG = getLogger(__name__)
 
@@ -46,7 +47,7 @@ class ELBListenerRule(AWSResource):
         """Return ``True`` if the rule exists, a default rule included.
 
         Returns ``False`` if the API raises ``RuleNotFoundException``
-        (error code ``RuleNotFound``).
+        (error code ``RuleNotFound``) or returns no rule.
         """
         return self._describe_rule() is not None
 
@@ -54,11 +55,11 @@ class ELBListenerRule(AWSResource):
     def is_default(self) -> bool:
         """Return ``True`` if this is its listener's default rule.
 
-        :raises botocore.exceptions.ClientError: if the rule does not exist
-            (error code ``RuleNotFound``) or the API call fails.
+        :raises IHELBListenerRuleNotFound: if the rule does not exist: the API raises ``RuleNotFound``
+            or returns no rule. It is a ``ClientError`` with error code ``RuleNotFound``.
+        :raises botocore.exceptions.ClientError: if the API call fails otherwise.
         """
-        response = self._client.describe_rules(RuleArns=[self._resource_id])
-        return response["Rules"][0]["IsDefault"]
+        return self._get_rule()["IsDefault"]
 
     @property
     def rule_arn(self) -> str:
@@ -113,9 +114,25 @@ class ELBListenerRule(AWSResource):
         :raises botocore.exceptions.ClientError: on errors other than ``RuleNotFound``.
         """
         try:
-            response = self._client.describe_rules(RuleArns=[self._resource_id])
+            return self._get_rule()
         except ClientError as err:
             if err.response["Error"]["Code"] == "RuleNotFound":
                 return None
             raise
-        return response["Rules"][0]
+
+    def _get_rule(self) -> dict:
+        """Return the rule's description.
+
+        :raises IHELBListenerRuleNotFound: if ``describe_rules`` raises ``RuleNotFound`` or returns no rule.
+        :raises botocore.exceptions.ClientError: on other errors.
+        """
+        try:
+            response = self._client.describe_rules(RuleArns=[self._resource_id])
+        except ClientError as err:
+            if err.response["Error"]["Code"] == "RuleNotFound":
+                raise IHELBListenerRuleNotFound(self._resource_id, err) from err
+            raise
+        rules = response.get("Rules", [])
+        if not rules:
+            raise IHELBListenerRuleNotFound(self._resource_id)
+        return rules[0]
