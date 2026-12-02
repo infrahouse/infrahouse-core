@@ -188,6 +188,10 @@ Cross-Account AWS Access
     ec2 = session.client("ec2")
     s3 = session.client("s3")
 
+    # Role chaining: assume RoleB with RoleA's session, for a role that trusts only RoleA
+    role_a = get_session(role_arn="arn:aws:iam::123456789012:role/RoleA", region="us-west-2")
+    kms = get_client("kms", role_arn="arn:aws:iam::123456789012:role/RoleB", session=role_a)
+
 Orchestrator Raft Reconciliation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

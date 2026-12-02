@@ -39,18 +39,18 @@ Session, Client, and Resource Functions
 =======================================
 
 The ``aws`` module provides three functions for obtaining boto3 objects.
-All three accept optional ``role_arn`` and ``region`` parameters.
+All three accept optional ``role_arn``, ``region``, ``session_name`` and ``session`` parameters.
 
-``get_session(role_arn=None, region=None)``
+``get_session(role_arn=None, region=None, session_name=None, session=None)``
     Returns a ``boto3.Session``, optionally with assumed-role credentials.
     Use this when you need to create multiple clients or resources from
     the same set of credentials.
 
-``get_client(service_name, role_arn=None, region=None)``
+``get_client(service_name, role_arn=None, region=None, session_name=None, session=None)``
     Convenience wrapper -- creates a session and returns a single low-level
     client (e.g. ``get_client("ec2")``).
 
-``get_resource(service_name, role_arn=None, region=None)``
+``get_resource(service_name, role_arn=None, region=None, session_name=None, session=None)``
     Convenience wrapper -- creates a session and returns a single high-level
     resource (e.g. ``get_resource("dynamodb")``).
 
@@ -101,6 +101,25 @@ first API call is made::
     # Read a secret from another account
     secret = Secret("my-secret", role_arn="arn:aws:iam::123456789012:role/SecretsReader")
     print(secret.value)
+
+**Role chaining:** pass an existing ``boto3.Session`` as ``session`` and the role is
+assumed with that session's credentials instead of the default ones. This is how to
+reach a role that trusts only another role, e.g. a probe role that trusts only
+``key-tester``::
+
+    # boto3_session is key-tester; only key-tester can assume the probe role
+    kms = get_client("kms", role_arn=probe_role_arn, region="us-west-2", session=boto3_session)
+
+With ``role_arn``, ``region`` defaults to the given session's region. Without
+``role_arn``, ``get_client`` and ``get_resource`` create the client or resource
+from the given session in ``region``, and ``get_session`` returns the given
+session itself: a session's region can't be changed, so ``get_session`` raises
+``ValueError`` for any ``region`` other than the session's own. ``assume_role()``
+takes the same ``session`` parameter.
+
+When ``sts:AssumeRole`` fails, ``assume_role()``, ``get_session()`` and the
+functions built on it log one line, ``Failed to assume role <ARN>: <code>: <message>``,
+and re-raise the ``ClientError``.
 
 **Session names** are auto-generated from the caller's module and function name
 for CloudTrail auditing.  You can override this with the ``session_name`` parameter.

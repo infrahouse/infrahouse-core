@@ -26,6 +26,8 @@ from typing import Optional
 import boto3
 import requests
 from boto3 import Session
+from boto3.resources.base import ServiceResource
+from botocore.client import BaseClient
 from botocore.exceptions import (
     ClientError,
     NoCredentialsError,
@@ -128,7 +130,55 @@ class _CredentialErrorMessage:
         return f"Available profiles: {', '.join(aws_config.profiles)}."
 
 
-def assume_role(role_arn, region=None, session_name=None) -> dict:
+class _RoleAssumption:  # pylint: disable=too-few-public-methods
+    """
+    The ``sts:AssumeRole`` call behind :func:`assume_role` and :func:`get_session`, so that both make it the same
+    way and log a failure the same way.
+    """
+
+    @staticmethod
+    def credentials(role_arn: str, session_name: str, region: Optional[str], session: Optional[Session]) -> dict:
+        """
+        Assume a role and return the ``Credentials`` of STS's answer.
+
+        :param role_arn: Role to be assumed.
+        :param session_name: Session name for the assumed role.
+        :param region: Region of the STS client. If None, the session's region, or botocore's resolution without a
+            session.
+        :param session: Session whose credentials call ``AssumeRole`` (role chaining). If None, the default
+            credentials do.
+        :return: The ``Credentials`` dictionary: ``AccessKeyId``, ``SecretAccessKey``, ``SessionToken``,
+            ``Expiration``.
+        :raise ClientError: If STS refuses. One line is logged first: the role ARN, the AWS error code and message.
+        """
+        LOG.debug("Assuming role %s with session name %s", role_arn, session_name)
+        sts = (
+            session.client("sts", region_name=region)
+            if session is not None
+            else boto3.client("sts", region_name=region)
+        )
+        try:
+            response = sts.assume_role(RoleArn=role_arn, RoleSessionName=session_name)
+        except ClientError as err:
+            error = err.response.get("Error", {})
+            LOG.error(
+                "Failed to assume role %s: %s: %s",
+                role_arn,
+                error.get("Code", "Unknown"),
+                error.get("Message") or "No details provided",
+            )
+            raise
+        # AccessKeyId is not secret, log it for debugging
+        LOG.debug("Successfully assumed role %s (AccessKeyId: %s)", role_arn, response["Credentials"]["AccessKeyId"])
+        return response["Credentials"]
+
+
+def assume_role(
+    role_arn: str,
+    region: Optional[str] = None,
+    session_name: Optional[str] = None,
+    session: Optional[Session] = None,
+) -> dict:
     """
     Assume a given role and return a dictionary with credentials.
 
@@ -138,8 +188,12 @@ def assume_role(role_arn, region=None, session_name=None) -> dict:
     :type region: str
     :param session_name: Session name for the assumed role. If None, auto-generated from caller context.
     :type session_name: str
+    :param session: A boto3 session whose credentials assume the role, for role chaining. If None, the default
+        credentials do. See :func:`get_session`.
+    :type session: boto3.Session
     :return: A dictionary with three keys: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and AWS_SESSION_TOKEN
     :rtype: dict
+    :raise ClientError: If STS refuses, after logging one line with the role ARN, the AWS error code and message.
     """
     if session_name is None:
         # Auto-generate from caller context
@@ -150,20 +204,14 @@ def assume_role(role_arn, region=None, session_name=None) -> dict:
         session_name = f"{mod_name}.{caller}"
 
     try:
-        LOG.debug("Assuming role %s with session name %s", role_arn, session_name)
-        client = boto3.client("sts", region_name=region)
-        response = client.assume_role(RoleArn=role_arn, RoleSessionName=session_name)
-        # AccessKeyId is not secret, log it for debugging
-        access_key_id = response["Credentials"]["AccessKeyId"]
-        LOG.debug("Successfully assumed role %s (AccessKeyId: %s)", role_arn, access_key_id)
-        return {var: response["Credentials"].get(key) for var, key in VALUE_MAP.items()}
-    except ClientError as err:
-        LOG.error(err)
+        credentials = _RoleAssumption.credentials(role_arn, session_name, region, session)
+    except ClientError:
         LOG.debug(
             "To revert environment:\n%s",
             "\n".join([f"unset {key}" for key in VALUE_MAP]),
         )
         raise
+    return {var: credentials.get(key) for var, key in VALUE_MAP.items()}
 
 
 def get_aws_client(service_name: str, profile: str, region: str, session=None):
@@ -261,7 +309,12 @@ def get_aws_session(aws_config: AWSConfig, aws_profile: str, aws_region: str, us
     return boto3.Session(region_name=aws_region, profile_name=aws_profile)
 
 
-def get_session(role_arn=None, region=None, session_name=None):
+def get_session(
+    role_arn: Optional[str] = None,
+    region: Optional[str] = None,
+    session_name: Optional[str] = None,
+    session: Optional[Session] = None,
+) -> Session:
     """
     Get a boto3 session, optionally with assumed role credentials.
 
@@ -269,15 +322,30 @@ def get_session(role_arn=None, region=None, session_name=None):
     with the same credentials. For single client/resource creation, prefer
     :func:`get_client` or :func:`get_resource` instead.
 
-    :param role_arn: IAM role ARN to assume. If None, returns a default session.
+    With ``role_arn``, the role is assumed by ``session``'s credentials when a session is given (role chaining:
+    the role only has to trust the identity of ``session``), and by the default credentials otherwise.
+
+    Without ``role_arn``, a given ``session`` is returned as it is. A boto3 session's region can't be changed, so
+    ``region`` must then be None or ``session``'s own region; any other region raises ``ValueError``. For a client
+    or resource in another region from the same session, use :func:`get_client` or :func:`get_resource`, which
+    honour ``region``.
+
+    :param role_arn: IAM role ARN to assume. If None, returns ``session``, or a default session if none is given.
     :type role_arn: str
-    :param region: AWS region name.
+    :param region: AWS region name, for the STS call and the returned session. If None, ``session``'s region when a
+        session is given; otherwise botocore resolves it.
     :type region: str
     :param session_name: Session name for CloudTrail auditing. If None, auto-generated
         from caller context (module.function format).
     :type session_name: str
+    :param session: An existing boto3 session whose credentials assume ``role_arn``. If None, the default
+        credentials do.
+    :type session: boto3.Session
     :return: A boto3 Session object.
     :rtype: boto3.Session
+    :raise ClientError: If STS refuses to assume the role, after logging one line with the role ARN, the AWS error
+        code and message.
+    :raise ValueError: If ``session`` is given without ``role_arn`` and ``region`` isn't the session's region.
 
     Example::
 
@@ -288,6 +356,10 @@ def get_session(role_arn=None, region=None, session_name=None):
 
         # Without role assumption (uses default credentials)
         session = get_session(region="us-west-2")
+
+        # Role chaining: role-b trusts only role-a, so role-a's session assumes it
+        role_a = get_session(role_arn="arn:aws:iam::123456789012:role/role-a", region="us-west-2")
+        role_b = get_session(role_arn="arn:aws:iam::123456789012:role/role-b", session=role_a)
     """
     if role_arn:
         if session_name is None:
@@ -298,24 +370,40 @@ def get_session(role_arn=None, region=None, session_name=None):
             mod_name = module.__name__ if module else "unknown_module"
             session_name = f"{mod_name}.{caller}"
 
-        sts = boto3.client("sts", region_name=region)
-        assumed_role = sts.assume_role(RoleArn=role_arn, RoleSessionName=session_name)
-        session = boto3.Session(
-            aws_access_key_id=assumed_role["Credentials"]["AccessKeyId"],
-            aws_secret_access_key=assumed_role["Credentials"]["SecretAccessKey"],
-            aws_session_token=assumed_role["Credentials"]["SessionToken"],
+        if session is not None and region is None:
+            region = session.region_name
+        credentials = _RoleAssumption.credentials(role_arn, session_name, region, session)
+        assumed_session = boto3.Session(
+            aws_access_key_id=credentials["AccessKeyId"],
+            aws_secret_access_key=credentials["SecretAccessKey"],
+            aws_session_token=credentials["SessionToken"],
             region_name=region,
         )
         # Verify the assumed identity
-        sts = session.client("sts", region_name=region)
+        sts = assumed_session.client("sts", region_name=region)
         response = sts.get_caller_identity()
         LOG.debug("Assumed role: %s", json.dumps(response, indent=4))
+        return assumed_session
+
+    if session is not None:
+        if region is not None and region != session.region_name:
+            raise ValueError(
+                f"Can't return the given session for region {region}: it is for region {session.region_name}, and"
+                " a session's region can't be changed. Create the session with that region, or use get_client() or"
+                " get_resource() with region=..."
+            )
         return session
 
     return boto3.Session(region_name=region)
 
 
-def get_client(service_name, role_arn=None, region=None, session_name=None):
+def get_client(
+    service_name: str,
+    role_arn: Optional[str] = None,
+    region: Optional[str] = None,
+    session_name: Optional[str] = None,
+    session: Optional[Session] = None,
+) -> BaseClient:
     """
     Get an AWS service client, optionally assuming a role.
 
@@ -324,13 +412,19 @@ def get_client(service_name, role_arn=None, region=None, session_name=None):
 
     :param service_name: AWS service name (e.g., "ec2", "s3", "dynamodb").
     :type service_name: str
-    :param role_arn: IAM role ARN to assume. If None, uses default credentials.
+    :param role_arn: IAM role ARN to assume. If None, uses ``session``, or the default credentials if no session is
+        given.
     :type role_arn: str
-    :param region: AWS region name.
+    :param region: AWS region name of the client. If None, the session's region.
     :type region: str
     :param session_name: Session name for CloudTrail auditing. If None, auto-generated.
     :type session_name: str
+    :param session: An existing boto3 session. With ``role_arn``, its credentials assume the role (role chaining);
+        without, the client is made from it directly, in ``region``. See :func:`get_session`.
+    :type session: boto3.Session
     :return: A boto3 client for the specified service.
+    :raise ClientError: If STS refuses to assume the role, after logging one line with the role ARN, the AWS error
+        code and message.
 
     Example::
 
@@ -339,14 +433,24 @@ def get_client(service_name, role_arn=None, region=None, session_name=None):
 
         # Same account, specific region
         s3 = get_client("s3", region="eu-west-1")
+
+        # Role chaining: boto3_session is key-tester, and only key-tester can assume the probe role
+        kms = get_client("kms", role_arn=probe_role_arn, region="us-west-2", session=boto3_session)
     """
-    session = get_session(role_arn=role_arn, region=region, session_name=session_name)
-    LOG.debug("Returning %s client in %s region", service_name, session.region_name)
+    if role_arn or session is None:
+        session = get_session(role_arn=role_arn, region=region, session_name=session_name, session=session)
+    LOG.debug("Returning %s client in %s region", service_name, region or session.region_name)
     # boto3 stubs use Literal types for service names; str works fine at runtime
     return session.client(service_name, region_name=region)  # type: ignore[arg-type]
 
 
-def get_resource(service_name, role_arn=None, region=None, session_name=None):
+def get_resource(
+    service_name: str,
+    role_arn: Optional[str] = None,
+    region: Optional[str] = None,
+    session_name: Optional[str] = None,
+    session: Optional[Session] = None,
+) -> ServiceResource:
     """
     Get an AWS service resource, optionally assuming a role.
 
@@ -356,13 +460,19 @@ def get_resource(service_name, role_arn=None, region=None, session_name=None):
 
     :param service_name: AWS service name (e.g., "dynamodb", "s3").
     :type service_name: str
-    :param role_arn: IAM role ARN to assume. If None, uses default credentials.
+    :param role_arn: IAM role ARN to assume. If None, uses ``session``, or the default credentials if no session is
+        given.
     :type role_arn: str
-    :param region: AWS region name.
+    :param region: AWS region name of the resource. If None, the session's region.
     :type region: str
     :param session_name: Session name for CloudTrail auditing. If None, auto-generated.
     :type session_name: str
+    :param session: An existing boto3 session. With ``role_arn``, its credentials assume the role (role chaining);
+        without, the resource is made from it directly, in ``region``. See :func:`get_session`.
+    :type session: boto3.Session
     :return: A boto3 resource for the specified service.
+    :raise ClientError: If STS refuses to assume the role, after logging one line with the role ARN, the AWS error
+        code and message.
 
     Example::
 
@@ -373,9 +483,13 @@ def get_resource(service_name, role_arn=None, region=None, session_name=None):
         # S3 in specific region
         s3 = get_resource("s3", region="us-east-1")
         bucket = s3.Bucket("my-bucket")
+
+        # Role chaining through an existing session
+        dynamodb = get_resource("dynamodb", role_arn=probe_role_arn, session=boto3_session)
     """
-    session = get_session(role_arn=role_arn, region=region, session_name=session_name)
-    LOG.debug("Returning %s resource in %s region", service_name, session.region_name)
+    if role_arn or session is None:
+        session = get_session(role_arn=role_arn, region=region, session_name=session_name, session=session)
+    LOG.debug("Returning %s resource in %s region", service_name, region or session.region_name)
     # boto3 stubs use Literal types for service names; str works fine at runtime
     return session.resource(service_name, region_name=region)  # type: ignore[arg-type]
 
