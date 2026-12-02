@@ -7,13 +7,21 @@ Provides ``exists`` / ``delete()`` support plus image queries via :class:`ECRIma
 from __future__ import annotations
 
 from logging import getLogger
-from typing import List
+from typing import List, NoReturn
 
 from botocore.exceptions import ClientError
 
 from infrahouse_core.aws.base import AWSResource
+from infrahouse_core.aws.exceptions import (
+    IHECRException,
+    IHECRImageNotFound,
+    IHECRRepositoryNotFound,
+)
 
 LOG = getLogger(__name__)
+
+#: The ``BatchGetImage`` failure code for an image the repository doesn't have.
+_IMAGE_NOT_FOUND_FAILURE = "ImageNotFound"
 
 
 class ECRImage:
@@ -78,6 +86,7 @@ class ECRImage:
         """Return the image digest.
 
         :rtype: str | None
+        :return: The image digest. ``None`` if the image is not found.
         """
         try:
             response = self._client.describe_images(
@@ -100,13 +109,20 @@ class ECRImage:
         same manifest, ``ImageAlreadyExistsException`` is caught silently.
 
         :param tag: The tag to apply.
+        :raises IHECRImageNotFound: If the repository has no such image. It is a ``ClientError`` with error code
+            ``ImageNotFoundException``.
+        :raises IHECRException: If ``batch_get_image`` returns no image for another reason (e.g. ``KmsError``),
+            which it names.
         :raises ClientError: On AWS API errors (except ``ImageAlreadyExistsException``).
         """
         response = self._client.batch_get_image(
             repositoryName=self._repository_name,
             imageIds=[self.image_id],
         )
-        manifest = response["images"][0]["imageManifest"]
+        images = response.get("images", [])
+        if not images:
+            self._raise_no_image(response.get("failures", []))
+        manifest = images[0]["imageManifest"]
         try:
             self._client.put_image(
                 repositoryName=self._repository_name,
@@ -128,6 +144,19 @@ class ECRImage:
         if self._digest:
             return {"imageDigest": self._digest}
         return {"imageTag": self._tag}
+
+    def _raise_no_image(self, failures: List[dict]) -> NoReturn:
+        """Raise the error for a ``batch_get_image`` response with no image.
+
+        :param failures: The response's ``failures``.
+        :raises IHECRImageNotFound: If there is no failure other than ``ImageNotFound``.
+        :raises IHECRException: Otherwise, naming the failures.
+        """
+        other_failures = [failure for failure in failures if failure.get("failureCode") != _IMAGE_NOT_FOUND_FAILURE]
+        if not other_failures:
+            raise IHECRImageNotFound(self._repository_name, self.image_id)
+        reasons = "; ".join(f"{failure.get('failureCode')}: {failure.get('failureReason')}" for failure in failures)
+        raise IHECRException(f"BatchGetImage returned no image {self.image_id} from {self._repository_name}: {reasons}")
 
 
 class ECRRepository(AWSResource):
@@ -152,9 +181,12 @@ class ECRRepository(AWSResource):
 
     @property
     def exists(self) -> bool:
-        """Return ``True`` if the repository exists."""
+        """Return ``True`` if the repository exists.
+
+        Returns ``False`` if the API raises ``RepositoryNotFoundException`` or returns no repository.
+        """
         try:
-            self._client.describe_repositories(repositoryNames=[self._resource_id])
+            self._describe_repository()
             return True
         except ClientError as err:
             if err.response["Error"]["Code"] == "RepositoryNotFoundException":
@@ -166,10 +198,11 @@ class ECRRepository(AWSResource):
         """Return the full URI of the repository.
 
         :rtype: str
-        :raises ClientError: If the repository does not exist.
+        :raises IHECRRepositoryNotFound: If the repository does not exist. It is a ``ClientError`` with error code
+            ``RepositoryNotFoundException``.
+        :raises ClientError: On other AWS API errors.
         """
-        response = self._client.describe_repositories(repositoryNames=[self._resource_id])
-        return response["repositories"][0]["repositoryUri"]
+        return self._describe_repository()["repositoryUri"]
 
     def get_image(self, tag: str = None, digest: str = None) -> ECRImage:
         """Return an :class:`ECRImage` for the given tag or digest.
@@ -212,3 +245,21 @@ class ECRRepository(AWSResource):
                 LOG.info("ECR repository %s does not exist.", self._resource_id)
             else:
                 raise
+
+    def _describe_repository(self) -> dict:
+        """Return the repository's description.
+
+        :raises IHECRRepositoryNotFound: If ``describe_repositories`` raises ``RepositoryNotFoundException`` or
+            returns no repository.
+        :raises ClientError: On other AWS API errors.
+        """
+        try:
+            response = self._client.describe_repositories(repositoryNames=[self._resource_id])
+        except ClientError as err:
+            if err.response["Error"]["Code"] == "RepositoryNotFoundException":
+                raise IHECRRepositoryNotFound(self._resource_id, err) from err
+            raise
+        repositories = response.get("repositories", [])
+        if not repositories:
+            raise IHECRRepositoryNotFound(self._resource_id)
+        return repositories[0]
