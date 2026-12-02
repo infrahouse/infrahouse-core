@@ -16,11 +16,17 @@ The sender keeps the key that :meth:`RegistrationTokenSender.request_key` verifi
 :meth:`RegistrationTokenSender.ensure_pending_wait` passed after the key request. The caller can't hand it another
 key, or deliver before the checks.
 
+The lifecycle state comes from :attr:`~infrahouse_core.aws.asg_instance.ASGInstance.lifecycle_state`. For an instance
+Auto Scaling doesn't list (detached, or terminated and no longer listed), that read raises
+:class:`~infrahouse_core.aws.exceptions.IHASGInstanceNotFound`, which says so, before
+:meth:`RegistrationTokenSender.ensure_pending_wait` is called. The error reaches the Lambda's caller, no token is
+minted, and :meth:`RegistrationTokenSender.deliver` refuses: the state check hasn't passed.
+
 Typical use, in the registration Lambda::
 
     sender = RegistrationTokenSender(EC2Instance(instance_id, session=session), account_id, region)
     sender.request_key(send_timeout=240)
-    sender.ensure_pending_wait(asg_instance.lifecycle_state)
+    sender.ensure_pending_wait(asg_instance.lifecycle_state)  # IHASGInstanceNotFound if Auto Scaling doesn't list it
     # ... check that GitHub doesn't list the runner, then mint the token ...
     sender.deliver(token)
 """

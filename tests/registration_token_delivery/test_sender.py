@@ -7,11 +7,14 @@ state check.
 import base64
 import logging
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
+from infrahouse_core.aws.asg_instance import ASGInstance
+from infrahouse_core.aws.exceptions import IHASGInstanceNotFound
 from infrahouse_core.aws.instance_identity import InstanceIdentityCertificates
 from infrahouse_core.registration_token_delivery import (
     IHAlreadyRegistered,
@@ -238,6 +241,29 @@ def test_not_pending_wait(certificates, state):
     """An instance past its launch hook (a job may have run on it) gets no token."""
     with pytest.raises(IHTokenDeliveryRejected, match=state):
         _sender(CannedInstance(), certificates).ensure_pending_wait(state)
+
+
+def test_instance_auto_scaling_doesnt_list_gets_no_token(signer, certificates):
+    """
+    An instance Auto Scaling doesn't list (detached, or gone) gets no token (issue #177): its lifecycle state can't be
+    read, the error says why, and with no state check passed, deliver() sends nothing.
+    """
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    document = make_document()
+    instance = CannedInstance((0, _reply(_public_der(key), document, signer.sign(document)), ""))
+    sender = _sender(instance, certificates)
+    sender.request_key()
+
+    asg_instance = ASGInstance(instance_id=instance.instance_id, region=REGION)
+    asg_instance._autoscaling_client_instance = mock.MagicMock()
+    asg_instance._autoscaling_client_instance.describe_auto_scaling_instances.return_value = {
+        "AutoScalingInstances": []
+    }
+    with pytest.raises(IHASGInstanceNotFound, match="Auto Scaling doesn't list"):
+        sender.ensure_pending_wait(asg_instance.lifecycle_state)
+    with pytest.raises(IHTokenDeliveryRejected, match="lifecycle state wasn't checked"):
+        sender.deliver(TOKEN)
+    assert len(instance.commands) == 1
 
 
 def test_deliver_encrypts_to_the_verified_key(signer, certificates):

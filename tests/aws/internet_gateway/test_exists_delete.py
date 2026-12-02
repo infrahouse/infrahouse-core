@@ -84,3 +84,23 @@ def test_delete_unexpected_error():
         with pytest.raises(ClientError) as exc_info:
             igw.delete()
         assert exc_info.value.response["Error"]["Code"] == "AccessDeniedException"
+
+
+def test_exists_false_for_no_gateways():
+    """No gateway in the response (issue #177): the gateway doesn't exist."""
+    igw = InternetGateway(IGW_ID, region="us-east-1")
+    mock_client = mock.MagicMock()
+    mock_client.describe_internet_gateways.return_value = {"InternetGateways": []}
+    with mock.patch.object(InternetGateway, "_client", new_callable=mock.PropertyMock, return_value=mock_client):
+        assert igw.exists is False
+
+
+def test_delete_no_gateways():
+    """No gateway in the response (issue #177): delete() is a no-op, not an IndexError."""
+    igw = InternetGateway(IGW_ID, region="us-east-1")
+    mock_client = mock.MagicMock()
+    mock_client.describe_internet_gateways.return_value = {"InternetGateways": []}
+    with mock.patch.object(InternetGateway, "_client", new_callable=mock.PropertyMock, return_value=mock_client):
+        igw.delete()
+    mock_client.detach_internet_gateway.assert_not_called()
+    mock_client.delete_internet_gateway.assert_not_called()

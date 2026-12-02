@@ -38,10 +38,13 @@ class InternetGateway(AWSResource):
 
     @property
     def exists(self) -> bool:
-        """Return ``True`` if the internet gateway exists."""
+        """Return ``True`` if the internet gateway exists.
+
+        Returns ``False`` if the API raises ``InvalidInternetGatewayID.NotFound`` or returns no gateway.
+        """
         try:
-            self._client.describe_internet_gateways(InternetGatewayIds=[self._resource_id])
-            return True
+            response = self._client.describe_internet_gateways(InternetGatewayIds=[self._resource_id])
+            return bool(response.get("InternetGateways"))
         except ClientError as err:
             if err.response["Error"]["Code"] == "InvalidInternetGatewayID.NotFound":
                 return False
@@ -61,7 +64,12 @@ class InternetGateway(AWSResource):
                 return
             raise
 
-        for attachment in response["InternetGateways"][0].get("Attachments", []):
+        gateways = response.get("InternetGateways", [])
+        if not gateways:
+            LOG.info("Internet gateway %s does not exist.", self._resource_id)
+            return
+
+        for attachment in gateways[0].get("Attachments", []):
             vpc_id = attachment["VpcId"]
             self._client.detach_internet_gateway(InternetGatewayId=self._resource_id, VpcId=vpc_id)
             LOG.info("Detached internet gateway %s from VPC %s", self._resource_id, vpc_id)

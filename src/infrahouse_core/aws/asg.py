@@ -10,6 +10,7 @@ from botocore.exceptions import ClientError
 
 from infrahouse_core.aws import get_client
 from infrahouse_core.aws.asg_instance import ASGInstance
+from infrahouse_core.aws.exceptions import IHASGNotFound
 
 LOG = getLogger(__name__)
 
@@ -37,6 +38,7 @@ class ASG:
     def instances(self) -> List[ASGInstance]:
         """
         :return: List of EC2 instances in the autoscaling group.
+        :raise IHASGNotFound: when Auto Scaling doesn't list the group.
         """
         return [
             ASGInstance(
@@ -45,7 +47,7 @@ class ASG:
                 role_arn=self._role_arn,
                 session=self._session,
             )
-            for instance in self._describe_auto_scaling_groups["AutoScalingGroups"][0]["Instances"]
+            for instance in self._describe_auto_scaling_group["Instances"]
         ]
 
     @property
@@ -53,21 +55,21 @@ class ASG:
         """
         :return: A dictionary with the autoscaling group tags. Keys are tag names,
             and values - the tag values.
+        :raise IHASGNotFound: when Auto Scaling doesn't list the group.
         """
         # Tags are returned as a list of dictionaries, where each dictionary has 'Key' and 'Value' keys.
         # We want to expose them as a dictionary, where the key is the tag name and the value - the tag value.
-        return {tag["Key"]: tag["Value"] for tag in self._describe_auto_scaling_groups["AutoScalingGroups"][0]["Tags"]}
+        return {tag["Key"]: tag["Value"] for tag in self._describe_auto_scaling_group["Tags"]}
 
     @property
     def launch_tags(self) -> dict:
         """
         :return: Same as :attr:`tags`, but only the tags the group propagates
             to instances at launch.
+        :raise IHASGNotFound: when Auto Scaling doesn't list the group.
         """
         return {
-            tag["Key"]: tag["Value"]
-            for tag in self._describe_auto_scaling_groups["AutoScalingGroups"][0]["Tags"]
-            if tag["PropagateAtLaunch"]
+            tag["Key"]: tag["Value"] for tag in self._describe_auto_scaling_group["Tags"] if tag["PropagateAtLaunch"]
         }
 
     @property
@@ -161,6 +163,17 @@ class ASG:
                 )
             LOG.debug("Created autoscaling client in %s region", self._autoscaling_client_instance.meta.region_name)
         return self._autoscaling_client_instance
+
+    @property
+    def _describe_auto_scaling_group(self) -> dict:
+        """
+        :return: The group's element of ``AutoScalingGroups`` from ``describe_auto_scaling_groups``.
+        :raise IHASGNotFound: when the response lists no group.
+        """
+        groups = self._describe_auto_scaling_groups["AutoScalingGroups"]
+        if not groups:
+            raise IHASGNotFound(self._asg_name)
+        return groups[0]
 
     @property
     def _describe_auto_scaling_groups(self):
