@@ -91,4 +91,5 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   (ELBv2, SNS, ...) return `ListenerNotFound` / `NotFound`, not `ListenerNotFoundException` / `NotFoundException`.
   Tests build modeled errors with the `aws_error(service, shape)` fixture (`elbv2_error(shape)` for ELBv2) in
   `tests/aws/conftest.py`, which reads the code from the model. `tests/aws/test_error_codes.py` walks every module
-  under `aws/` and fails when a compared code is an exception's name but the model gives it a different code
+  under `aws/` and fails when a compared code is an exception's name but the model gives it a different code. It
+  resolves codes held in names bound to literals (e.g. a `frozenset` constant) and fails on a code it can't read
