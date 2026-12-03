@@ -201,7 +201,7 @@ def test_get_client_chains_through_given_session(given_session, default_sts, new
     given_session.client.assert_called_once_with("sts", region_name="us-east-1")
     default_sts.assert_not_called()
     assumed = new_session.return_value
-    assumed.client.assert_any_call("kms", region_name="us-east-1")
+    assumed.client.assert_any_call("kms", region_name="us-east-1", config=None)
     assert client is assumed.client.return_value
 
 
@@ -222,7 +222,7 @@ def test_get_client_from_given_session_without_role(given_session, default_sts, 
     """No role: the client comes from the given session, in the requested region, even one other than the session's."""
     client = get_client("s3", region="eu-west-1", session=given_session)
 
-    given_session.client.assert_called_once_with("s3", region_name="eu-west-1")
+    given_session.client.assert_called_once_with("s3", region_name="eu-west-1", config=None)
     default_sts.assert_not_called()
     new_session.assert_not_called()
     assert client is given_session.client.return_value
@@ -232,7 +232,7 @@ def test_get_client_from_given_session_region_none(given_session):
     """No role, no region: the client is in the given session's region (boto3 falls back to it for None)."""
     get_client("s3", session=given_session)
 
-    given_session.client.assert_called_once_with("s3", region_name=None)
+    given_session.client.assert_called_once_with("s3", region_name=None, config=None)
 
 
 def test_get_resource_from_given_session_without_role(given_session, new_session):

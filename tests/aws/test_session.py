@@ -197,7 +197,7 @@ class TestASGSession:
         asg = ASG("my-asg", region="us-east-1", session=mock_session)
         client = asg._autoscaling_client
 
-        mock_session.client.assert_called_once_with("autoscaling", region_name="us-east-1")
+        mock_session.client.assert_called_once_with("autoscaling", region_name="us-east-1", config=None)
         mock_get_client.assert_not_called()
         assert client is mock_client
 
