@@ -28,6 +28,7 @@ import requests
 from boto3 import Session
 from boto3.resources.base import ServiceResource
 from botocore.client import BaseClient
+from botocore.config import Config
 from botocore.exceptions import (
     ClientError,
     NoCredentialsError,
@@ -397,12 +398,14 @@ def get_session(
     return boto3.Session(region_name=region)
 
 
-def get_client(
+def get_client(  # pylint: disable=too-many-arguments
     service_name: str,
     role_arn: Optional[str] = None,
     region: Optional[str] = None,
     session_name: Optional[str] = None,
     session: Optional[Session] = None,
+    *,
+    config: Optional[Config] = None,
 ) -> BaseClient:
     """
     Get an AWS service client, optionally assuming a role.
@@ -422,6 +425,10 @@ def get_client(
     :param session: An existing boto3 session. With ``role_arn``, its credentials assume the role (role chaining);
         without, the client is made from it directly, in ``region``. See :func:`get_session`.
     :type session: boto3.Session
+    :param config: A botocore config for the returned client, e.g. its timeouts and retries. It applies to that
+        client only: the STS calls :func:`get_session` makes to assume ``role_arn`` keep botocore's defaults. If
+        None, botocore's defaults. Keyword only.
+    :type config: botocore.config.Config
     :return: A boto3 client for the specified service.
     :raise ClientError: If STS refuses to assume the role, after logging one line with the role ARN, the AWS error
         code and message.
@@ -436,12 +443,17 @@ def get_client(
 
         # Role chaining: boto3_session is key-tester, and only key-tester can assume the probe role
         kms = get_client("kms", role_arn=probe_role_arn, region="us-west-2", session=boto3_session)
+
+        # A client whose calls end within seconds and aren't retried
+        autoscaling = get_client(
+            "autoscaling", config=Config(connect_timeout=2, read_timeout=5, retries={"total_max_attempts": 1})
+        )
     """
     if role_arn or session is None:
         session = get_session(role_arn=role_arn, region=region, session_name=session_name, session=session)
     LOG.debug("Returning %s client in %s region", service_name, region or session.region_name)
     # boto3 stubs use Literal types for service names; str works fine at runtime
-    return session.client(service_name, region_name=region)  # type: ignore[arg-type]
+    return session.client(service_name, region_name=region, config=config)  # type: ignore[arg-type]
 
 
 def get_resource(
