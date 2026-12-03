@@ -6,6 +6,7 @@ from logging import getLogger
 from pprint import pformat
 from typing import Dict, List, Optional
 
+from boto3 import Session
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
@@ -22,12 +23,12 @@ class ASG:
     def __init__(
         self,
         asg_name: str,
-        region: str = None,
-        role_arn: str = None,
-        session=None,
+        region: Optional[str] = None,
+        role_arn: Optional[str] = None,
+        session: Optional[Session] = None,
         *,
         client_config: Optional[Config] = None,
-    ):
+    ) -> None:
         """
         :param asg_name: The name of the Auto Scaling group.
         :type asg_name: str
@@ -38,11 +39,14 @@ class ASG:
         :param session: A boto3 session to make the Auto Scaling client from, instead of :func:`get_client`.
         :type session: boto3.Session
         :param client_config: A botocore config for the group's Auto Scaling client, on both paths: the client
-            from ``session`` and the one from :func:`get_client`. E.g. short ``connect_timeout`` and
-            ``read_timeout`` and ``retries={"total_max_attempts": 1}``, so that a lifecycle write either ends
-            within that bound or fails, and nothing retries it after the caller gave up. It doesn't apply to the
-            STS calls that assume ``role_arn``, nor to the :class:`ASGInstance` objects of :attr:`instances`.
-            If None, botocore's defaults. Keyword only.
+            from ``session`` and the one from :func:`get_client`. E.g. ``retries={"total_max_attempts": 1}``, so
+            that botocore makes one attempt per call and never retries a lifecycle write, and short
+            ``connect_timeout`` and ``read_timeout``, so that a stalled connect or read fails. Those are socket
+            timeouts: they don't bound a call's total time. DNS resolution isn't under ``connect_timeout``, and
+            ``read_timeout`` limits each wait for data, not the whole response. A caller with a deadline still
+            needs its own wait, and must treat a write that didn't answer in time as one whose outcome is
+            unknown. The config doesn't apply to the STS calls that assume ``role_arn``, nor to the
+            :class:`ASGInstance` objects of :attr:`instances`. If None, botocore's defaults. Keyword only.
         :type client_config: botocore.config.Config
         """
         self._asg_name = asg_name
@@ -171,9 +175,9 @@ class ASG:
         :type instance_id: str
         :param lifecycle_action_token: The token of the lifecycle action to complete, as its lifecycle event
             carries it (``detail.LifecycleActionToken``). Sent as ``LifecycleActionToken``, with ``InstanceId``
-            only when ``instance_id`` is given. Auto Scaling goes by the token, and refuses the token of an action
-            that is over, even while the instance has a newer action pending on the same hook. It doesn't check
-            ``InstanceId`` against the token. Keyword only.
+            only when ``instance_id`` is given. Auto Scaling refuses the token of an action that is over, with or
+            without ``InstanceId``, even while the instance has a newer action pending on the same hook: an
+            ``InstanceId`` doesn't get a stale token past that refusal. Keyword only.
         :type lifecycle_action_token: str
         :raise ClientError: As Auto Scaling returns it when it refuses the call, e.g. ``ValidationError``
             (``No active Lifecycle Action found with token ...``) for the token of an action that is over.
@@ -207,9 +211,10 @@ class ASG:
         :type instance_id: str
         :param lifecycle_action_token: The token of the lifecycle action to extend, as its lifecycle event
             carries it (``detail.LifecycleActionToken``). Sent as ``LifecycleActionToken``, with ``InstanceId``
-            only when ``instance_id`` is given. Auto Scaling goes by the token, and refuses the token of an action
-            that is over, even while the instance has a newer action pending on the same hook. It doesn't check
-            ``InstanceId`` against the token. Keyword only.
+            only when ``instance_id`` is given. Auto Scaling goes by the token: it refuses the token of an action
+            that is over, with or without ``InstanceId``, even while the instance has a newer action pending on the
+            same hook, and it accepted a heartbeat with a pending action's token and an ``InstanceId`` that isn't
+            in the group. Keyword only.
         :type lifecycle_action_token: str
         :raise ClientError: As Auto Scaling returns it when it refuses the call, e.g. ``ValidationError``
             (``No active Lifecycle Action found with token ...``) for the token of an action that is over.
@@ -268,13 +273,15 @@ class ASG:
         """
         if lifecycle_action_token is None:
             return {"InstanceId": instance_id or ASGInstance().instance_id}
-        # InstanceId goes with the token when the caller has it, because Auto Scaling accepts both and still goes by
-        # the token. Live check of #185 on 2026-12-03 in us-west-2: one instance with two launch actions on one hook
-        # (a warm pool's), the first (T1) over, the second (T2) pending. RecordLifecycleActionHeartbeat with T1 alone,
-        # and with T1 and the instance's InstanceId, and CompleteLifecycleAction ABANDON with the same two, each got
-        # HTTP 400 ValidationError "No active Lifecycle Action found with token <T1>", and the instance stayed in
-        # Pending:Wait. A heartbeat with T2 succeeded alone, with the instance's InstanceId, and with an InstanceId
-        # that isn't in the group (i-0123456789abcdef0): Auto Scaling doesn't check InstanceId against the token.
+        # InstanceId goes with the token when the caller has it: Auto Scaling accepts both, and with both it still
+        # refuses a stale token. Live check of #185 on 2026-12-03 in us-west-2: one instance with two launch actions
+        # on one hook (a warm pool's), the first (T1) over, the second (T2) pending. RecordLifecycleActionHeartbeat
+        # with T1 alone, and with T1 and the instance's InstanceId, and CompleteLifecycleAction ABANDON with the same
+        # two, each got HTTP 400 ValidationError "No active Lifecycle Action found with token <T1>", and the instance
+        # stayed in Pending:Wait. A heartbeat with T2 succeeded alone, with the instance's InstanceId, and with an
+        # InstanceId that isn't in the group (i-0123456789abcdef0): for a heartbeat, Auto Scaling goes by the token
+        # and doesn't check InstanceId against it. CompleteLifecycleAction with a pending token and a mismatched
+        # InstanceId wasn't tried.
         target = {"LifecycleActionToken": lifecycle_action_token}
         if instance_id:
             target["InstanceId"] = instance_id

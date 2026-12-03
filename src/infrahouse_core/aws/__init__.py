@@ -425,8 +425,8 @@ def get_client(  # pylint: disable=too-many-arguments
     :param session: An existing boto3 session. With ``role_arn``, its credentials assume the role (role chaining);
         without, the client is made from it directly, in ``region``. See :func:`get_session`.
     :type session: boto3.Session
-    :param config: A botocore config for the returned client, e.g. its timeouts and retries. It applies to that
-        client only: the STS calls :func:`get_session` makes to assume ``role_arn`` keep botocore's defaults. If
+    :param config: A botocore config for the returned client, e.g. its retries and its socket timeouts. It applies to
+        that client only: the STS calls :func:`get_session` makes to assume ``role_arn`` keep botocore's defaults. If
         None, botocore's defaults. Keyword only.
     :type config: botocore.config.Config
     :return: A boto3 client for the specified service.
@@ -444,7 +444,8 @@ def get_client(  # pylint: disable=too-many-arguments
         # Role chaining: boto3_session is key-tester, and only key-tester can assume the probe role
         kms = get_client("kms", role_arn=probe_role_arn, region="us-west-2", session=boto3_session)
 
-        # A client whose calls end within seconds and aren't retried
+        # One attempt per call, and socket timeouts that fail a stalled connect or read. They don't bound a
+        # call's total time: DNS resolution isn't under connect_timeout, and read_timeout is per wait for data.
         autoscaling = get_client(
             "autoscaling", config=Config(connect_timeout=2, read_timeout=5, retries={"total_max_attempts": 1})
         )
