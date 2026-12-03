@@ -16,9 +16,9 @@ from infrahouse_core.aws.vpc_endpoint import VPCEndpoint
 VPCE_ID = "vpce-0123456789abcdef0"
 
 # EC2 doesn't model its error codes in botocore, so the codes below can't come from the ``aws_error`` fixture.
-# ``InvalidVpcEndpoint.NotFound`` is what ``DeleteVpcEndpoints`` listed under ``Unsuccessful`` for a missing
-# endpoint, live (infrahouse/infrahouse-core#183). EC2's API reference documents ``InvalidVpcEndpointId.NotFound``
-# with the same meaning, "the specified VPC endpoint does not exist".
+# Live (infrahouse/infrahouse-core#183), for a missing endpoint ``DeleteVpcEndpoints`` listed
+# ``InvalidVpcEndpoint.NotFound`` under ``Unsuccessful`` and ``DescribeVpcEndpoints`` raised
+# ``InvalidVpcEndpointId.NotFound``. EC2's API reference gives both the same meaning, so both are tested everywhere.
 NOT_FOUND_CODES = ["InvalidVpcEndpoint.NotFound", "InvalidVpcEndpointId.NotFound"]
 
 

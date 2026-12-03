@@ -18,10 +18,10 @@ from infrahouse_core.aws.exceptions import IHVPCEndpointDeletionRefused
 LOG = getLogger(__name__)
 
 # The codes EC2 gives for a VPC endpoint it doesn't know. EC2 doesn't model its error codes in botocore, so they
-# come from live results and EC2's API reference. Live (infrahouse/infrahouse-core#183, us-east-1, 2026-12-02),
-# ``DeleteVpcEndpoints`` for a missing endpoint succeeds and lists it under ``Unsuccessful`` with
-# ``InvalidVpcEndpoint.NotFound``. The API reference documents ``InvalidVpcEndpointId.NotFound`` with the same
-# meaning ("the specified VPC endpoint does not exist"), the code this class handled before.
+# come from live results (infrahouse/infrahouse-core#183, us-east-1, 2026-12-02), each from a different call:
+# ``DescribeVpcEndpoints`` (``exists``) fails with ``InvalidVpcEndpointId.NotFound``, while ``DeleteVpcEndpoints``
+# (``delete()``) succeeds and lists the endpoint under ``Unsuccessful`` with ``InvalidVpcEndpoint.NotFound``.
+# EC2's API reference documents both as "the specified VPC endpoint does not exist", so both count everywhere.
 _NOT_FOUND_CODES = frozenset({"InvalidVpcEndpoint.NotFound", "InvalidVpcEndpointId.NotFound"})
 
 # ``State`` once the endpoint is deleted. The API returns it lowercase (``deleted``) although botocore's model spells
