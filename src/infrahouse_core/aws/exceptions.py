@@ -107,6 +107,39 @@ class IHEC2InstanceNotFound(IHEC2Exception, _NotFoundClientError):
         return self.__class__, (self.instance_id, self.original_error)
 
 
+class IHVPCEndpointDeletionRefused(IHEC2Exception, ClientError):
+    """EC2 refused to delete a VPC endpoint.
+
+    ``DeleteVpcEndpoints`` is a batch call: when it can't delete an endpoint, it doesn't fail, it succeeds and lists
+    the endpoint under ``Unsuccessful`` with its own error code and message. For example, a Gateway Load Balancer
+    endpoint whose routes still exist, or an endpoint another service manages. ``VPCEndpoint.delete()`` raises this
+    for any such entry other than not-found (the endpoint is already gone).
+
+    It is a ``ClientError`` carrying that entry's code: ``response["Error"]["Code"]`` is :attr:`error_code` and
+    ``operation_name`` is ``DeleteVpcEndpoints``, so callers that catch ``ClientError`` or check the code keep
+    working. ``response["Error"]["Message"]`` is :attr:`message`, which names the endpoint, the code and EC2's
+    message. There is no AWS exception to chain to: EC2 returned the refusal in a successful response.
+
+    :param vpc_endpoint_id: ID of the VPC endpoint.
+    :param error_code: The code EC2 listed for the endpoint under ``Unsuccessful``.
+    :param error_message: The message EC2 listed for the endpoint under ``Unsuccessful``.
+    """
+
+    OPERATION_NAME = "DeleteVpcEndpoints"
+
+    def __init__(self, vpc_endpoint_id: str, error_code: str, error_message: str):
+        message = f"EC2 refused to delete VPC endpoint {vpc_endpoint_id}: {error_code}: {error_message}"
+        super().__init__({"Error": {"Code": error_code, "Message": message}}, self.OPERATION_NAME)
+        self.message = message
+        self.vpc_endpoint_id = vpc_endpoint_id
+        self.error_code = error_code
+        self.error_message = error_message
+
+    def __reduce__(self) -> Tuple[Callable[..., IHVPCEndpointDeletionRefused], tuple]:
+        """Pickle as this class, not as the plain ``ClientError`` that ``ClientError.__reduce__`` gives."""
+        return self.__class__, (self.vpc_endpoint_id, self.error_code, self.error_message)
+
+
 class IHAutoScalingException(IHAWSException):
     """Auto Scaling related InfraHouse exception"""
 
