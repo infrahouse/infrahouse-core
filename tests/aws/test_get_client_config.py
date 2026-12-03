@@ -13,7 +13,7 @@ import pytest
 
 from infrahouse_core.aws import get_client
 
-ROLE_ARN = "arn:aws:iam::123456789012:role/probe-role"
+ROLE_ARN = "arn:aws:iam::ACCOUNT-ID:role/probe-role"
 REGION = "us-east-1"
 CREDENTIALS = {
     "AccessKeyId": "ASIAEXAMPLEEXAMPLE",
@@ -46,7 +46,7 @@ def new_session():
     """``boto3.Session``: the default session, or the assumed-role session."""
     with mock.patch("infrahouse_core.aws.boto3.Session") as session_class:
         session_class.return_value.client.return_value.get_caller_identity.return_value = {
-            "Arn": "arn:aws:sts::123456789012:assumed-role/probe-role/probe"
+            "Arn": "arn:aws:sts::ACCOUNT-ID:assumed-role/probe-role/probe"
         }
         yield session_class
 

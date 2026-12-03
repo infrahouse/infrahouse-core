@@ -15,7 +15,7 @@ import pytest
 from infrahouse_core.aws.asg import ASG
 
 REGION = "us-west-2"
-ROLE_ARN = "arn:aws:iam::123456789012:role/probe-role"
+ROLE_ARN = "arn:aws:iam::ACCOUNT-ID:role/probe-role"
 
 pytestmark = pytest.mark.usefixtures("no_aws_environment")
 
@@ -100,10 +100,12 @@ def test_get_client_path_real_client_has_config(dummy_session, bounded_config):
     assert client.meta.config.retries["total_max_attempts"] == 1
 
 
-def test_real_client_without_config_has_botocore_defaults(dummy_session):
-    """No client_config: botocore's defaults, 60 s timeouts and retries, as on main."""
+def test_real_client_without_config_is_a_plain_client(dummy_session):
+    """No client_config: the client's settings are those of a plain Auto Scaling client from the same session, as
+    on main, whatever SDK settings the environment holds."""
     client = ASG("my-asg", region=REGION, session=dummy_session)._autoscaling_client
+    plain = dummy_session.client("autoscaling", region_name=REGION)
 
-    assert client.meta.config.connect_timeout == 60
-    assert client.meta.config.read_timeout == 60
-    assert "total_max_attempts" not in client.meta.config.retries
+    assert client.meta.config.connect_timeout == plain.meta.config.connect_timeout
+    assert client.meta.config.read_timeout == plain.meta.config.read_timeout
+    assert client.meta.config.retries == plain.meta.config.retries

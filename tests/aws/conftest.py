@@ -54,7 +54,7 @@ def elbv2_error(aws_error) -> Callable[[str], ClientError]:  # pylint: disable=r
 def no_aws_environment(monkeypatch, tmp_path):
     """
     Clear every AWS credential, profile and region setting a test could otherwise pick up, so that a missed mock
-    can't reach a real account.
+    can't reach a real account, and the SDK settings that change a client's timeouts and retries.
     """
     for name in (
         "AWS_ACCESS_KEY_ID",
@@ -64,6 +64,9 @@ def no_aws_environment(monkeypatch, tmp_path):
         "AWS_DEFAULT_PROFILE",
         "AWS_DEFAULT_REGION",
         "AWS_REGION",
+        "AWS_DEFAULTS_MODE",
+        "AWS_MAX_ATTEMPTS",
+        "AWS_RETRY_MODE",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
