@@ -4,8 +4,9 @@ Module for ASG class - a class to work with Autoscaling group.
 
 from logging import getLogger
 from pprint import pformat
-from typing import Dict, List
+from typing import Dict, List, Optional
 
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 from infrahouse_core.aws import get_client
@@ -18,11 +19,37 @@ LOG = getLogger(__name__)
 class ASG:
     """AWS Autoscaling group."""
 
-    def __init__(self, asg_name: str, region: str = None, role_arn: str = None, session=None):
+    def __init__(
+        self,
+        asg_name: str,
+        region: str = None,
+        role_arn: str = None,
+        session=None,
+        *,
+        client_config: Optional[Config] = None,
+    ):
+        """
+        :param asg_name: The name of the Auto Scaling group.
+        :type asg_name: str
+        :param region: AWS region of the group. If None, the session's region, or botocore's resolution.
+        :type region: str
+        :param role_arn: IAM role to assume for the Auto Scaling client. Ignored when ``session`` is given.
+        :type role_arn: str
+        :param session: A boto3 session to make the Auto Scaling client from, instead of :func:`get_client`.
+        :type session: boto3.Session
+        :param client_config: A botocore config for the group's Auto Scaling client, on both paths: the client
+            from ``session`` and the one from :func:`get_client`. E.g. short ``connect_timeout`` and
+            ``read_timeout`` and ``retries={"total_max_attempts": 1}``, so that a lifecycle write either ends
+            within that bound or fails, and nothing retries it after the caller gave up. It doesn't apply to the
+            STS calls that assume ``role_arn``, nor to the :class:`ASGInstance` objects of :attr:`instances`.
+            If None, botocore's defaults. Keyword only.
+        :type client_config: botocore.config.Config
+        """
         self._asg_name = asg_name
         self._region = region
         self._role_arn = role_arn
         self._session = session
+        self._client_config = client_config
         self._autoscaling_client_instance = None
 
     @property
@@ -156,10 +183,12 @@ class ASG:
     def _autoscaling_client(self):
         if self._autoscaling_client_instance is None:
             if self._session is not None:
-                self._autoscaling_client_instance = self._session.client("autoscaling", region_name=self._region)
+                self._autoscaling_client_instance = self._session.client(
+                    "autoscaling", region_name=self._region, config=self._client_config
+                )
             else:
                 self._autoscaling_client_instance = get_client(
-                    "autoscaling", region=self._region, role_arn=self._role_arn
+                    "autoscaling", region=self._region, role_arn=self._role_arn, config=self._client_config
                 )
             LOG.debug("Created autoscaling client in %s region", self._autoscaling_client_instance.meta.region_name)
         return self._autoscaling_client_instance
