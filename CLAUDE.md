@@ -108,6 +108,16 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   removed (`removed_network_interface_ids`); waiting and trying again is the caller's. A lookup that fails
   (`ClientError` or `BotoCoreError`) is named in the message, never raised in place of the in-use error.
   EC2 doesn't model its error codes in botocore: its codes come from the EC2 API reference
+- `elastic_ip.py` - `ElasticIP(allocation_id)`. For an allocation ID EC2 doesn't know (e.g. already released),
+  `DescribeAddresses` / `ReleaseAddress` fail with `InvalidAllocationID.NotFound` (checked live; EC2 doesn't model
+  its codes): it and `InvalidAddressID.NotFound` make `exists` `False` and `delete()` a no-op
+- `vpc_endpoint.py` - `VPCEndpoint(vpc_endpoint_id)`. `DeleteVpcEndpoints` is a batch call: it doesn't raise when it
+  can't delete the endpoint, it lists it under `Unsuccessful`. `delete()` reads that list: not-found
+  (`InvalidVpcEndpoint.NotFound`, as EC2 returned it live, or `InvalidVpcEndpointId.NotFound`) is a no-op; any other
+  code raises `IHVPCEndpointDeletionRefused` (under `IHEC2Exception`), a `ClientError` carrying that code (operation
+  `DeleteVpcEndpoints`, nothing to chain to) whose message names the endpoint, the code and EC2's message. `exists`
+  is `False` for those not-found codes, an empty list or `State` `deleted` (the API returns it lowercase; botocore's
+  enum says `Deleted`, so it is compared case-insensitively)
 - `route53/zone.py` - Route53 zone and DNS record management. A records are round-robin: `add_record()` appends
   an IP and `delete_record()` removes one. Neither writes a value twice, and both drop duplicates older versions
   wrote; `delete_record()` removes every copy of the IP and DELETEs the record when none is left, with the values
