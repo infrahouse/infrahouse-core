@@ -55,12 +55,20 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   call `sts:AssumeRole` (role chaining; `region` defaults to the session's). Without `role_arn`, `get_session()`
   returns the session itself and raises `ValueError` for another region; `get_client()` / `get_resource()` honour
   `region`. `_RoleAssumption` makes the call for both and logs a refusal as one line
-  (`Failed to assume role <ARN>: <code>: <message>`) before re-raising
+  (`Failed to assume role <ARN>: <code>: <message>`) before re-raising. `get_client(config=)` (keyword only) passes a
+  botocore `Config` to the returned client only: the STS calls of role assumption keep botocore's defaults
 - `asg.py` / `asg_instance.py` - AutoScaling Group and instance lifecycle management. Auto Scaling has no not-found
   error: for a group or instance it doesn't list it returns an empty list. `ASG.instances` / `tags` / `launch_tags`
   then raise `IHASGNotFound` (`exists` is `False`), and `ASGInstance.lifecycle_state` raises `IHASGInstanceNotFound`,
   never `None` or an invented state. Neither is a `ClientError`. `OrchestratorRaftCluster.nodes` skips (and logs) an
-  instance whose `lifecycle_state` raises it; `RegistrationTokenSender` gives it no token
+  instance whose `lifecycle_state` raises it; `RegistrationTokenSender` gives it no token.
+  `ASG.complete_lifecycle_action()` / `record_lifecycle_action_heartbeat()` take `lifecycle_action_token` (keyword
+  only, from the event's `detail.LifecycleActionToken`). With it, the call is for that action only: Auto Scaling
+  refuses the token of an action that is over (`ValidationError`), even while the instance has a newer action pending
+  on the hook, e.g. after leaving a warm pool (checked live, #185). `InstanceId` goes along only when `instance_id` is
+  given, and the local instance isn't looked up. Without a token, `InstanceId` is `instance_id` or the local
+  instance's, as before. `ASG(client_config=)` (keyword only) is a botocore `Config` for its Auto Scaling client, on
+  both paths (`session.client()` and `get_client()`); not for STS, nor for the `ASGInstance`s of `instances`
 - `ec2_instance.py` - EC2 instance wrapper with SSM command execution support. When EC2 doesn't know the instance
   (`InvalidInstanceID.NotFound`, or, for one purged after termination, `describe_instances` returning no
   reservation), the properties that read the description raise `IHEC2InstanceNotFound` and `exists` is `False`.

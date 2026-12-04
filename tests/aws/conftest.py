@@ -5,6 +5,7 @@ from typing import Callable, Dict
 import boto3
 import pytest
 from botocore.client import BaseClient
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 
@@ -47,3 +48,39 @@ def elbv2_error(aws_error) -> Callable[[str], ClientError]:  # pylint: disable=r
         return aws_error("elbv2", shape_name)
 
     return _make
+
+
+@pytest.fixture
+def no_aws_environment(monkeypatch, tmp_path):
+    """
+    Clear every AWS credential, profile and region setting a test could otherwise pick up, so that a missed mock
+    can't reach a real account, and the SDK settings that change a client's timeouts and retries.
+    """
+    for name in (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+        "AWS_DEFAULT_REGION",
+        "AWS_REGION",
+        "AWS_DEFAULTS_MODE",
+        "AWS_MAX_ATTEMPTS",
+        "AWS_RETRY_MODE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+
+@pytest.fixture
+def dummy_session(no_aws_environment) -> boto3.Session:  # pylint: disable=redefined-outer-name,unused-argument
+    """A real boto3 session in us-west-2 with dummy credentials. Making a client from it calls nothing."""
+    return boto3.Session(aws_access_key_id="AKIDEXAMPLE", aws_secret_access_key="secret", region_name="us-west-2")
+
+
+@pytest.fixture
+def bounded_config() -> Config:
+    """A client config like the registration Lambda's (issue #185): short timeouts and a single attempt."""
+    return Config(connect_timeout=2, read_timeout=5, retries={"total_max_attempts": 1})
