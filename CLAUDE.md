@@ -136,7 +136,10 @@ The library is organized into two main areas under `src/infrahouse_core/`:
 - `github.py` - GitHub Actions self-hosted runner management via GitHub API, integrates with AWS Secrets Manager for
   token storage. GitHub App installation tokens come from a `GitHubTokenSource`: `GitHubAppTokenSource` signs the
   App JWT with a `JWTSigner`, either `KMSSigner` (`kms:Sign`, the key stays in KMS) or `PEMSecretSigner` (PEM in
-  Secrets Manager). `get_tmp_token()` is the PEM-signed source behind the original signature
+  Secrets Manager). `get_tmp_token()` is the PEM-signed source behind the original signature.
+  `installation_token(repositories=[...])` asks for a token for those repositories only, through the module's own
+  session (PyGithub can't): a token GitHub grants for other repositories, or with other permissions than requested
+  (`metadata: read` aside), is revoked and `IHGitHubTokenScopeError` raised
 - `registration_token_delivery/` - Runner registration token delivery over SSM (SEC-46 slice 3). `protocol.py`
   holds the paths and the exit codes, and `DeliveryProtocol` builds the two commands the sender runs on the instance.
   The SSM agent runs `AWS-RunShellScript` with `sh` (dash on Ubuntu) and the scripts are bash, so each command is

@@ -30,6 +30,7 @@ from requests import HTTPError
 
 from infrahouse_core import github as ih_github
 from infrahouse_core.aws import secretsmanager
+from infrahouse_core.exceptions import IHGitHubTokenScopeError
 from infrahouse_core.github import (
     GitHubAppTokenSource,
     GitHubTokenSource,
@@ -187,6 +188,7 @@ class FakeGitHubApp(ThreadingHTTPServer):
         self.org_lookup_status = 200
         self.token_status = 201
         self.token_body: dict = {"token": TOKEN, "expires_at": "2026-11-26T11:00:00Z"}
+        self.revoke_status = 204
         self.requests: List[RecordedRequest] = []
         self.lock = threading.Lock()
 
@@ -222,6 +224,16 @@ class _Handler(BaseHTTPRequestHandler):
         path = self._record()
         if _ACCESS_TOKENS_PATH.match(path):
             self._respond(self.server.token_status, self.server.token_body)
+        else:
+            self._respond(404, {"message": "Not Found"})
+
+    def do_DELETE(self) -> None:  # pylint: disable=invalid-name
+        path = self._record()
+        if path == "/installation/token" and self.server.revoke_status == 204:
+            self.send_response(204)
+            self.end_headers()
+        elif path == "/installation/token":
+            self._respond(self.server.revoke_status, {"message": "Forbidden"})
         else:
             self._respond(404, {"message": "Not Found"})
 
@@ -570,6 +582,93 @@ def test_app_source_org_lookup_error_reaches_caller(fake_github, signer):
     assert ("POST", TOKEN_PATH) not in fake_github.calls
 
 
+# --- GitHubAppTokenSource, a token for some repositories ---
+
+REPOSITORIES = ["test-repo"]
+REPOSITORY_PERMISSIONS = {"contents": "write", "issues": "write", "pull_requests": "write"}
+
+
+def _repository_token(**overrides) -> dict:
+    """GitHub's answer to a token request for REPOSITORIES with REPOSITORY_PERMISSIONS, with ``overrides`` changed."""
+    body = {
+        "token": TOKEN,
+        "expires_at": "2026-11-26T11:00:00Z",
+        # GitHub adds metadata: read to every token.
+        "permissions": {**REPOSITORY_PERMISSIONS, "metadata": "read"},
+        "repository_selection": "selected",
+        "repositories": [{"name": "test-repo", "full_name": f"{ORG}/test-repo"}],
+    }
+    body.update(overrides)
+    return body
+
+
+def test_app_source_requests_only_the_repositories(fake_github, signer, app_key):
+    fake_github.token_body = _repository_token()
+
+    token = GitHubAppTokenSource(APP_ID, signer).installation_token(
+        ORG, permissions=REPOSITORY_PERMISSIONS, repositories=REPOSITORIES
+    )
+
+    assert token == TOKEN
+    assert fake_github.calls == APP_REQUESTS
+    token_request = fake_github.requests[-1]
+    assert token_request.body == {"repositories": REPOSITORIES, "permissions": REPOSITORY_PERMISSIONS}
+    assert _claims(token_request.jwt, app_key)["iss"] == str(APP_ID)
+
+
+def test_app_source_repositories_without_permissions(fake_github, signer):
+    """Without ``permissions``, the token has the installation's permissions; only the repositories are checked."""
+    fake_github.token_body = _repository_token(permissions={"contents": "read", "metadata": "read"})
+
+    assert GitHubAppTokenSource(APP_ID, signer).installation_token(ORG, repositories=REPOSITORIES) == TOKEN
+    assert fake_github.requests[-1].body == {"repositories": REPOSITORIES}
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({"repository_selection": "all", "repositories": None}, id="all-repositories"),
+        pytest.param({"repositories": [{"name": "test-repo"}, {"name": "other-repo"}]}, id="another-repository"),
+        pytest.param({"repositories": [{"name": "other-repo"}]}, id="other-repository"),
+        pytest.param({"permissions": {**REPOSITORY_PERMISSIONS, "workflows": "write"}}, id="more-permissions"),
+        pytest.param({"permissions": {"contents": "write"}}, id="fewer-permissions"),
+    ],
+)
+def test_app_source_revokes_a_token_other_than_requested(fake_github, signer, overrides):
+    fake_github.token_body = _repository_token(**overrides)
+
+    with pytest.raises(IHGitHubTokenScopeError) as err:
+        GitHubAppTokenSource(APP_ID, signer).installation_token(
+            ORG, permissions=REPOSITORY_PERMISSIONS, repositories=REPOSITORIES
+        )
+
+    revoke = fake_github.requests[-1]
+    assert (revoke.method, revoke.path) == ("DELETE", "/installation/token")
+    assert revoke.headers["authorization"] == f"token {TOKEN}"
+    assert TOKEN not in str(err.value)
+
+
+def test_app_source_says_when_revoking_fails(fake_github, signer):
+    fake_github.token_body = _repository_token(repository_selection="all", repositories=None)
+    fake_github.revoke_status = 403
+
+    with pytest.raises(IHGitHubTokenScopeError, match="not revoked") as err:
+        GitHubAppTokenSource(APP_ID, signer).installation_token(ORG, repositories=REPOSITORIES)
+
+    assert TOKEN not in str(err.value)
+
+
+def test_app_source_repository_token_error_reaches_caller(fake_github, signer):
+    fake_github.token_status = 422
+    fake_github.token_body = {"message": "There is at least one repository that does not exist or is not accessible"}
+
+    with pytest.raises(HTTPError) as err:
+        GitHubAppTokenSource(APP_ID, signer).installation_token(ORG, repositories=REPOSITORIES)
+
+    assert err.value.response.status_code == 422
+    assert "DELETE" not in [request.method for request in fake_github.requests]
+
+
 def test_kms_client_created_once_for_two_tokens(fake_github, kms_get_client, fake_kms):
     source = GitHubAppTokenSource(APP_ID, KMSSigner(KEY_ARN, region=REGION, role_arn=ROLE_ARN))
 
@@ -581,13 +680,19 @@ def test_kms_client_created_once_for_two_tokens(fake_github, kms_get_client, fak
     assert len(fake_kms.calls) == 2 * len(APP_REQUESTS)
 
 
-def test_no_key_jwt_or_token_in_logs(fake_github, signer, app_key, caplog):
+@pytest.mark.parametrize(
+    "scope",
+    [{}, {"permissions": REPOSITORY_PERMISSIONS, "repositories": REPOSITORIES}],
+    ids=["installation", "repositories"],
+)
+def test_no_key_jwt_or_token_in_logs(fake_github, signer, app_key, caplog, scope):
     caplog.set_level(logging.DEBUG, logger="infrahouse_core")
     # PyGithub logs response bodies, the token among them, on the github logger at DEBUG (2.11 and later), as the
     # class's note says; conftest's setup_logging() puts the root logger at DEBUG. This test is about our own logs.
     caplog.set_level(logging.INFO, logger="github")
+    fake_github.token_body = _repository_token()
 
-    token = GitHubAppTokenSource(APP_ID, signer).installation_token(ORG)
+    token = GitHubAppTokenSource(APP_ID, signer).installation_token(ORG, **scope)
 
     jwts = [request.jwt for request in fake_github.requests]
     assert jwts

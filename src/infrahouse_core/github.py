@@ -36,13 +36,14 @@ from github import GithubIntegration
 from github.Auth import AppAuth
 from github.Consts import DEFAULT_JWT_ALGORITHM, MAX_JWT_EXPIRY
 from requests import ConnectionError as RequestsConnectionError
-from requests import HTTPError, ReadTimeout, Response, Session
+from requests import HTTPError, ReadTimeout, RequestException, Response, Session
 from requests.adapters import HTTPAdapter
 from urllib3.exceptions import MaxRetryError, ReadTimeoutError
 from urllib3.util import Retry
 
 from infrahouse_core.aws import get_client
 from infrahouse_core.aws.secretsmanager import Secret
+from infrahouse_core.exceptions import IHGitHubTokenScopeError
 
 LOG = getLogger(__name__)
 
@@ -54,10 +55,10 @@ _GITHUB_API_URL = "https://api.github.com"
 _RETRY_TOTAL = 5
 _RETRY_BACKOFF_FACTOR = 0.5
 _RETRY_STATUS_FORCELIST = (429, 500, 502, 503, 504)
-# POST is retried on purpose, although it isn't idempotent. The only POST in this module requests a
-# runner registration token. Retrying it after a lost response at worst creates an extra short-lived
-# token, and GitHub expires unused tokens. Any POST added to this module later is retried too, so make
-# sure repeating it is harmless.
+# POST is retried on purpose, although it isn't idempotent. The POSTs in this module request a runner
+# registration token and an installation token for some repositories. Retrying one after a lost response
+# at worst creates an extra short-lived token, and GitHub expires unused tokens. Any POST added to this
+# module later is retried too, so make sure repeating it is harmless.
 _RETRY_ALLOWED_METHODS = frozenset({"GET", "DELETE", "POST"})
 
 # The JOSE header of the App JWTs that KMSSigner signs. GitHub accepts only RS256.
@@ -612,7 +613,9 @@ class GitHubTokenSource(ABC):  # pylint: disable=too-few-public-methods
     """
 
     @abstractmethod
-    def installation_token(self, github_org_name: str, permissions: Optional[dict] = None) -> str:
+    def installation_token(
+        self, github_org_name: str, permissions: Optional[dict] = None, repositories: Optional[List[str]] = None
+    ) -> str:
         """
         Return an installation access token for the App's installation in an organization.
 
@@ -622,6 +625,9 @@ class GitHubTokenSource(ABC):  # pylint: disable=too-few-public-methods
             ``{"organization_self_hosted_runners": "write"}``. ``None`` gets all the permissions of the
             installation.
         :type permissions: dict
+        :param repositories: The repositories of ``github_org_name`` the token reaches, by name without the
+            owner. ``None`` gets all the repositories of the installation.
+        :type repositories: list
         :return: The installation access token. GitHub expires it after one hour.
         :rtype: str
         """
@@ -666,7 +672,9 @@ class GitHubAppTokenSource(GitHubTokenSource):  # pylint: disable=too-few-public
         self._app_id = app_id
         self._signer = signer
 
-    def installation_token(self, github_org_name: str, permissions: Optional[dict] = None) -> str:
+    def installation_token(
+        self, github_org_name: str, permissions: Optional[dict] = None, repositories: Optional[List[str]] = None
+    ) -> str:
         """
         Return an installation access token for the App's installation in an organization.
 
@@ -675,19 +683,31 @@ class GitHubAppTokenSource(GitHubTokenSource):  # pylint: disable=too-few-public
         unchanged; GitHub rejects permissions it doesn't know and permissions
         the installation doesn't have.
 
+        With ``repositories``, GitHub's answer is checked: a token that reaches
+        other repositories, or, with ``permissions``, that has other permissions
+        (``metadata: read`` aside, which GitHub adds to every token), is revoked,
+        and :class:`IHGitHubTokenScopeError` is raised. PyGithub can't request a
+        token for some repositories, so that request goes through this module's
+        own session, and PyGithub never sees that token.
+
         :param github_org_name: The GitHub organization the App is installed in.
         :type github_org_name: str
         :param permissions: The permissions the token gets, as GitHub's API names them, for example
             ``{"organization_self_hosted_runners": "write"}``. ``None`` gets all the permissions of the
             installation.
         :type permissions: dict
+        :param repositories: The repositories of ``github_org_name`` the token reaches, by name without the
+            owner. ``None`` gets all the repositories of the installation.
+        :type repositories: list
         :return: The installation access token. GitHub expires it after one hour.
         :rtype: str
         :raises github.GithubException: If GitHub returns an error status when listing the App's
             installations or exchanging the JWT for a token, for example 422 for permissions the
             installation doesn't have. ``status`` holds the HTTP status.
         :raises requests.HTTPError: If GitHub returns an error status when asked which account
-            an installation belongs to.
+            an installation belongs to, or when exchanging the JWT for a token for ``repositories``,
+            for example 422 for a repository the installation doesn't have.
+        :raises IHGitHubTokenScopeError: If GitHub granted a token for ``repositories`` other than requested.
         :raises RuntimeError: If the GitHub App has no installation in ``github_org_name``.
         :raises botocore.exceptions.ClientError: If the signer's AWS call fails, for example
             ``kms:Sign`` with ``AccessDeniedException``.
@@ -699,7 +719,9 @@ class GitHubAppTokenSource(GitHubTokenSource):  # pylint: disable=too-few-public
             for installation in integration.get_installations():
                 if installation.target_type == "Organization":
                     if github_org_name == _get_org_name(auth, installation.id):
-                        return integration.get_access_token(installation.id, permissions=permissions).token
+                        if repositories is None:
+                            return integration.get_access_token(installation.id, permissions=permissions).token
+                        return _get_repository_token(auth, installation.id, repositories, permissions)
 
         raise RuntimeError(f"Could not find installation of {self._app_id} in organization {github_org_name}")
 
@@ -780,14 +802,93 @@ def _get_org_name(app_auth: AppAuth, installation_id: int) -> str:
     :raises requests.HTTPError: If the GitHub API returns a non-2xx status.
     """
     url = f"{_GITHUB_API_URL}/app/installations/{installation_id}"
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "Authorization": f"Bearer {app_auth.create_jwt()}",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-    response = _request("GET", url, headers=headers, timeout=30)
+    response = _request("GET", url, headers=_api_headers(f"Bearer {app_auth.create_jwt()}"), timeout=30)
     response.raise_for_status()
     return response.json()["account"]["login"]
+
+
+def _get_repository_token(
+    app_auth: AppAuth, installation_id: int, repositories: List[str], permissions: Optional[dict]
+) -> str:
+    """
+    Request an installation token for some repositories, and check that GitHub granted what was requested.
+
+    :param app_auth: The App's authentication, used to sign the request with a JWT.
+    :type app_auth: github.Auth.AppAuth
+    :param installation_id: The GitHub App installation ID.
+    :type installation_id: int
+    :param repositories: The repositories the token reaches, by name without the owner.
+    :type repositories: list
+    :param permissions: The permissions the token gets, or ``None`` for the installation's.
+    :type permissions: dict
+    :return: The installation access token.
+    :rtype: str
+    :raises requests.HTTPError: If GitHub returns an error status.
+    :raises IHGitHubTokenScopeError: If the token reaches other repositories or has other permissions.
+    """
+    body: dict = {"repositories": repositories}
+    if permissions is not None:
+        body["permissions"] = permissions
+    url = f"{_GITHUB_API_URL}/app/installations/{installation_id}/access_tokens"
+    response = _request("POST", url, headers=_api_headers(f"Bearer {app_auth.create_jwt()}"), timeout=30, body=body)
+    response.raise_for_status()
+    answer = response.json()
+
+    wanted = sorted(set(repositories))
+    granted = sorted(repository["name"] for repository in answer.get("repositories") or [])
+    problems = []
+    if answer.get("repository_selection") != "selected" or granted != wanted:
+        problems.append(f"repositories {granted or 'all'} rather than {wanted}")
+    if permissions is not None and _without_metadata(answer.get("permissions") or {}) != _without_metadata(permissions):
+        problems.append(f"permissions {answer.get('permissions')} rather than {permissions}")
+    if problems:
+        _revoke_installation_token(answer["token"], "; ".join(problems))
+    return answer["token"]
+
+
+def _without_metadata(permissions: dict) -> dict:
+    """
+    :param permissions: Permissions as GitHub's API names them.
+    :type permissions: dict
+    :return: ``permissions`` without ``metadata: read``, which GitHub adds to every installation token.
+    :rtype: dict
+    """
+    return {name: access for name, access in permissions.items() if (name, access) != ("metadata", "read")}
+
+
+def _revoke_installation_token(token: str, reason: str) -> None:
+    """
+    Revoke an installation token that GitHub granted other than requested, and raise.
+
+    :param token: The installation token.
+    :type token: str
+    :param reason: What GitHub granted other than requested, for the error message. Never the token.
+    :type reason: str
+    :raises IHGitHubTokenScopeError: Always, saying whether the token was revoked.
+    """
+    try:
+        response = _request(
+            "DELETE", f"{_GITHUB_API_URL}/installation/token", headers=_api_headers(f"token {token}"), timeout=30
+        )
+        response.raise_for_status()
+    except RequestException as err:
+        raise IHGitHubTokenScopeError(f"GitHub granted a token for {reason}, and it was not revoked: {err}") from err
+    raise IHGitHubTokenScopeError(f"GitHub granted a token for {reason}; it was revoked")
+
+
+def _api_headers(authorization: str) -> dict:
+    """
+    :param authorization: The ``Authorization`` header: ``Bearer <JWT>`` as the App, ``token <token>`` as an
+        installation.
+    :type authorization: str
+    :return: The headers of a GitHub REST API request.
+    :rtype: dict
+    """
+    return {
+        "Accept": "application/vnd.github+json",
+        "Authorization": authorization,
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
 
 
 @cache
@@ -838,7 +939,7 @@ def _get_session() -> Session:
     return session
 
 
-def _request(method: str, url: str, headers: dict, timeout: float) -> Response:
+def _request(method: str, url: str, headers: dict, timeout: float, body: Optional[dict] = None) -> Response:
     """
     Send one GitHub REST API request through the retrying session.
 
@@ -856,13 +957,17 @@ def _request(method: str, url: str, headers: dict, timeout: float) -> Response:
     :type headers: dict
     :param timeout: Connect and read timeout in seconds, applied to every attempt.
     :type timeout: float
+    :param body: The JSON body, or ``None`` for none.
+    :type body: dict
     :return: The response. An HTTP error status is returned, not raised.
     :rtype: requests.Response
     :raises requests.ReadTimeout: If every attempt timed out reading the response.
     :raises requests.ConnectionError: If a network error persisted through the retries.
     """
+    # Requests without a body are sent as they always were.
+    kwargs = {} if body is None else {"json": body}
     try:
-        return _get_session().request(method, url, headers=headers, timeout=timeout)
+        return _get_session().request(method, url, headers=headers, timeout=timeout, **kwargs)
     except RequestsConnectionError as err:
         cause = err.args[0] if err.args else None
         if isinstance(cause, MaxRetryError) and isinstance(cause.reason, ReadTimeoutError):
