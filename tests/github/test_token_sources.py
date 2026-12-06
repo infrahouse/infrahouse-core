@@ -583,6 +583,9 @@ def test_kms_client_created_once_for_two_tokens(fake_github, kms_get_client, fak
 
 def test_no_key_jwt_or_token_in_logs(fake_github, signer, app_key, caplog):
     caplog.set_level(logging.DEBUG, logger="infrahouse_core")
+    # PyGithub logs response bodies, the token among them, on the github logger at DEBUG (2.11 and later), as the
+    # class's note says; conftest's setup_logging() puts the root logger at DEBUG. This test is about our own logs.
+    caplog.set_level(logging.INFO, logger="github")
 
     token = GitHubAppTokenSource(APP_ID, signer).installation_token(ORG)
 
