@@ -1,12 +1,59 @@
 """Fixtures shared by the AWS resource tests."""
 
-from typing import Callable, Dict
+from typing import Callable, Dict, List
 
 import boto3
 import pytest
 from botocore.client import BaseClient
 from botocore.config import Config
 from botocore.exceptions import ClientError
+
+
+class FakeClock:
+    """
+    A monotonic clock that only moves when ``sleep()`` is called or a test calls ``advance()``.
+
+    The same clock as ``tests/aws/efs_file_system``'s, for the waits that use a deadline on ``time.monotonic()``.
+    ``advance()`` stands for an AWS call that takes time. ``sleep()`` refuses a negative time, as ``time.sleep()``
+    does.
+    """
+
+    def __init__(self):
+        self.now = 1000.0
+        self.sleeps: List[float] = []
+
+    def advance(self, seconds: float) -> None:
+        """Move the clock forward without sleeping, as a slow call does."""
+        self.now += seconds
+
+    def monotonic(self) -> float:
+        """The current time."""
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        """Record the sleep and move the clock forward."""
+        if seconds < 0:
+            raise ValueError(f"sleep length must be non-negative: {seconds}")
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+@pytest.fixture
+def fake_clock(monkeypatch) -> Callable[[str], FakeClock]:
+    """
+    Patch a module's ``monotonic`` and ``sleep`` with a ``FakeClock``, so its waits don't sleep.
+
+    The factory takes the module's name, e.g. ``fake_clock("infrahouse_core.aws.ec2_instance")``, and returns the
+    clock.
+    """
+
+    def _patch(module: str) -> FakeClock:
+        clock = FakeClock()
+        monkeypatch.setattr(f"{module}.monotonic", clock.monotonic)
+        monkeypatch.setattr(f"{module}.sleep", clock.sleep)
+        return clock
+
+    return _patch
 
 
 @pytest.fixture(scope="session")

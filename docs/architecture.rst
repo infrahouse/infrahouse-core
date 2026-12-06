@@ -31,7 +31,7 @@ Supporting modules provide logging, timeouts, filesystem helpers, and input vali
     ├── registration_token_delivery/  # Runner registration token over SSM
     ├── github.py                # GitHub Actions runner management
     ├── logging.py               # stdout/stderr log routing
-    ├── timeout.py               # SIGALRM-based timeout context manager
+    ├── timeout.py               # SIGALRM timeout(); not for I/O (waits use deadlines)
     └── validation.py            # Input validation helpers
 
 

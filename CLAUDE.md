@@ -148,7 +148,16 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   lifecycle state, encrypt with RSA-OAEP to the verified key only); `receiver.py`'s `RegistrationTokenReceiver` is
   the instance's half (ramfs check via `MountTable`, lock, decrypt, delete the key and ciphertext, marker)
 - `logging.py` - Logging setup with stdout/stderr splitting by log level
-- `timeout.py` - Timeout context manager
+- `timeout.py` - `timeout()`, a SIGALRM context manager, kept for the code outside this repo that imports it
+  (Terraform module tests, Lambdas). It must not wrap I/O: an alarm that fires during a socket read is taken by
+  urllib3 for a read timeout, botocore retries the call, and the one-shot alarm never fires again (#189). It works
+  only in the main thread. Nothing in `src/` uses it. Six waits keep a deadline on `time.monotonic()`, checked
+  after every call, and a result read before the check wins: `EC2Instance.execute_command()`'s two (send and
+  execution), the CloudFront and EMR Serverless waits in `delete()`, `EC2Instance.wait_for_bootstrap()` and the
+  EFS mount-target wait. The first four also cut each sleep to the time left and raise the builtin `TimeoutError`
+  naming what timed out; their tests patch the module's `monotonic` / `sleep` with the `fake_clock` fixture
+  (`tests/aws/conftest.py`). `wait_for_bootstrap()` and the EFS wait raise `IHBootstrapTimeout` /
+  `IHEFSMountTargetsTimeout`
 - `fs.py` - Filesystem utilities
 
 ### Key Patterns
