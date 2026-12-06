@@ -144,8 +144,10 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   a token for other repositories, or with other permissions than requested (`metadata: read` aside; with
   `permissions=None` only the repositories), is revoked as itself, where only GitHub's 204 counts, and
   `IHGitHubTokenScopeError` raised (`infrahouse_core.exceptions`, under `IHCoreException`), its message saying whether
-  the revoke worked. An answer without a token raises `RuntimeError`. No message, repr or log holds the token. A
-  `GitHubTokenSource` that can't limit a token to repositories raises `NotImplementedError` for them, never ignores them
+  the revoke worked. An answer without a usable token raises `RuntimeError`: none, or one that isn't all visible
+  ASCII (`[!-~]+`), which can't be sent in a header and so is neither checked nor revoked (requests would refuse it
+  with an error that quotes it). No message, repr or log holds the token. A `GitHubTokenSource` that can't limit a
+  token to repositories raises `NotImplementedError` for them, never ignores them
 - `registration_token_delivery/` - Runner registration token delivery over SSM (SEC-46 slice 3). `protocol.py`
   holds the paths and the exit codes, and `DeliveryProtocol` builds the two commands the sender runs on the instance.
   The SSM agent runs `AWS-RunShellScript` with `sh` (dash on Ubuntu) and the scripts are bash, so each command is

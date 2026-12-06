@@ -70,6 +70,10 @@ _RETRY_ALLOWED_METHODS = frozenset({"GET", "DELETE", "POST"})
 
 # A repository name without the owner, as GitHub allows it: ASCII letters, digits, '.', '-' and '_'.
 _REPOSITORY_NAME = re.compile(r"[A-Za-z0-9._-]+")
+# An installation token that can be sent in an Authorization header: visible ASCII characters only. Anything else
+# (a space, CR, LF, a character that isn't Latin-1) makes requests or http.client refuse the header with an error
+# that quotes it.
+_TOKEN = re.compile(r"[!-~]+")
 
 # The JOSE header of the App JWTs that KMSSigner signs. GitHub accepts only RS256.
 _JWT_HEADER = {"alg": "RS256", "typ": "JWT"}
@@ -709,7 +713,9 @@ class GitHubAppTokenSource(GitHubTokenSource):  # pylint: disable=too-few-public
         their full name, ``<github_org_name>/<name>``, ignoring case, as GitHub
         does. PyGithub can't request a token for some repositories, so that
         request goes through this module's own session, and PyGithub never sees
-        that token. No message or log of this class holds the token.
+        that token. A token that isn't all visible ASCII characters can't be
+        sent in a header, so it can't be checked or revoked: it counts as no
+        token. No message, repr or log of this class holds the token.
 
         :param github_org_name: The GitHub organization the App is installed in.
         :type github_org_name: str
@@ -735,7 +741,8 @@ class GitHubAppTokenSource(GitHubTokenSource):  # pylint: disable=too-few-public
         :raises IHGitHubTokenScopeError: If GitHub granted a token for ``repositories`` that reaches other
             repositories or has other permissions than requested. The message says whether it was revoked.
         :raises RuntimeError: If the GitHub App has no installation in ``github_org_name``, or if GitHub's answer
-            to the request for a token for ``repositories`` has no token.
+            to the request for a token for ``repositories`` has no usable token: none, or one that isn't all
+            visible ASCII characters. Such a token isn't revoked; GitHub expires it within the hour.
         :raises botocore.exceptions.ClientError: If the signer's AWS call fails, for example
             ``kms:Sign`` with ``AccessDeniedException``.
         """
@@ -841,7 +848,7 @@ class GitHubAppTokenSource(GitHubTokenSource):  # pylint: disable=too-few-public
         :rtype: str
         :raises requests.HTTPError: If GitHub returns an error status.
         :raises IHGitHubTokenScopeError: If the token reaches other repositories or has other permissions.
-        :raises RuntimeError: If GitHub's answer has no token.
+        :raises RuntimeError: If GitHub's answer has no usable token.
         """
         body: dict = {"repositories": repositories}
         if permissions is not None:
@@ -881,7 +888,8 @@ class GitHubAppTokenSource(GitHubTokenSource):  # pylint: disable=too-few-public
                 timeout=30,
             )
         except RequestException as err:
-            # The message of a requests error names the URL, never the request's headers.
+            # The token is visible ASCII only (see _token_answer), so the header is valid: requests raises no
+            # InvalidHeader, which would quote it, and the message of its other errors names the URL, not the headers.
             raise IHGitHubTokenScopeError(
                 f"{not_revoked}: {type(err).__name__}: {err}. It expires within the hour."
             ) from err
@@ -935,19 +943,21 @@ class GitHubAppTokenSource(GitHubTokenSource):  # pylint: disable=too-few-public
         :type response: requests.Response
         :param repositories: The repositories requested, for the error message.
         :type repositories: list
-        :return: The answer, a JSON object with a token.
+        :return: The answer, a JSON object with a token of visible ASCII characters, which can be sent in a header.
         :rtype: dict
-        :raises RuntimeError: If the answer isn't a JSON object with a token.
+        :raises RuntimeError: If the answer isn't a JSON object with such a token. The message doesn't quote it.
         """
         try:
             answer = response.json()
         except ValueError:
             # Not chained: a JSON error keeps the whole answer, and with it, maybe, a token.
             answer = None
-        if not isinstance(answer, dict) or not isinstance(answer.get("token"), str) or not answer["token"]:
+        token = answer.get("token") if isinstance(answer, dict) else None
+        if not isinstance(token, str) or not _TOKEN.fullmatch(token):
             raise RuntimeError(
-                f"GitHub's answer to the request for a token for {repositories} has no token:"
-                " it isn't a JSON object with one"
+                f"GitHub's answer to the request for a token for {repositories} has no usable token: it isn't a JSON"
+                " object with a token of visible ASCII characters. A token in it can't be sent in a header, so it"
+                " was neither checked nor revoked; GitHub expires it within the hour."
             )
         return answer
 
