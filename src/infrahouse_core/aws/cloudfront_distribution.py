@@ -11,13 +11,12 @@ distributions.  Deletion is a multi-step process:
 
 from __future__ import annotations
 
-import time
 from logging import getLogger
+from time import monotonic, sleep
 
 from botocore.exceptions import ClientError
 
 from infrahouse_core.aws.base import AWSResource
-from infrahouse_core.timeout import timeout
 
 LOG = getLogger(__name__)
 
@@ -146,19 +145,31 @@ class CloudFrontDistribution(AWSResource):
     def _wait_until_deployed(self) -> None:
         """Poll ``get_distribution`` until the status is ``Deployed``.
 
+        The wait is a deadline on :func:`time.monotonic`, checked after every poll, not the SIGALRM-based
+        ``timeout()``: an alarm that fires during the call is taken for a socket timeout and lost when botocore
+        retries (issue #189), and ``timeout()`` works only in the main thread. No sleep goes past the deadline.
+        A ``Deployed`` status read after it is returned, not turned into a timeout.
+
         :raises TimeoutError: If the status does not reach ``Deployed``
-            within :data:`_MAX_WAIT_SECONDS`.
+            within :data:`_MAX_WAIT_SECONDS`. The message names the distribution and its last status.
         """
-        with timeout(_MAX_WAIT_SECONDS):
-            while True:
-                response = self._client.get_distribution(Id=self._resource_id)
-                status = response["Distribution"]["Status"]
-                if status == "Deployed":
-                    return
-                LOG.debug(
-                    "Distribution %s status: %s — waiting %ds",
-                    self._resource_id,
-                    status,
-                    _POLL_INTERVAL_SECONDS,
+        deadline = monotonic() + _MAX_WAIT_SECONDS
+        while True:
+            response = self._client.get_distribution(Id=self._resource_id)
+            status = response["Distribution"]["Status"]
+            if status == "Deployed":
+                return
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"CloudFront distribution {self._resource_id} did not reach Deployed in {_MAX_WAIT_SECONDS} "
+                    f"seconds (status: {status})."
                 )
-                time.sleep(_POLL_INTERVAL_SECONDS)
+            pause = min(_POLL_INTERVAL_SECONDS, remaining)
+            LOG.debug(
+                "Distribution %s status: %s — waiting %.1fs",
+                self._resource_id,
+                status,
+                pause,
+            )
+            sleep(pause)

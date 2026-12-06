@@ -9,12 +9,11 @@ application is ``STARTED``, ``delete()`` will stop it first.
 from __future__ import annotations
 
 from logging import getLogger
-from time import sleep
+from time import monotonic, sleep
 
 from botocore.exceptions import ClientError
 
 from infrahouse_core.aws.base import AWSResource
-from infrahouse_core.timeout import timeout
 
 LOG = getLogger(__name__)
 
@@ -61,6 +60,10 @@ class EMRServerlessApplication(AWSResource):
 
         If the application is in ``STARTED`` state, it will be stopped first.
         Idempotent -- does nothing if the application does not exist.
+
+        :raises TimeoutError: If a ``STARTED`` application is not ``STOPPED``
+            within :data:`_STOP_TIMEOUT` seconds.
+        :raises ClientError: For unexpected AWS API errors.
         """
         try:
             response = self._client.get_application(applicationId=self._resource_id)
@@ -86,12 +89,28 @@ class EMRServerlessApplication(AWSResource):
                 raise
 
     def _wait_for_stopped(self) -> None:
-        """Poll until the application reaches ``STOPPED`` state."""
-        with timeout(_STOP_TIMEOUT):
-            while True:
-                response = self._client.get_application(applicationId=self._resource_id)
-                state = response["application"]["state"]
-                if state == "STOPPED":
-                    return
-                LOG.debug("Application %s state: %s -- waiting %ds", self._resource_id, state, _STOP_POLL_INTERVAL)
-                sleep(_STOP_POLL_INTERVAL)
+        """Poll until the application reaches ``STOPPED`` state.
+
+        The wait is a deadline on :func:`time.monotonic`, checked after every poll, not the SIGALRM-based
+        ``timeout()``: an alarm that fires during the call is taken for a socket timeout and lost when botocore
+        retries (issue #189), and ``timeout()`` works only in the main thread. No sleep goes past the deadline.
+        A ``STOPPED`` state read after it is returned, not turned into a timeout.
+
+        :raises TimeoutError: If the application is not ``STOPPED`` within :data:`_STOP_TIMEOUT` seconds.
+            The message names the application and its last state.
+        """
+        deadline = monotonic() + _STOP_TIMEOUT
+        while True:
+            response = self._client.get_application(applicationId=self._resource_id)
+            state = response["application"]["state"]
+            if state == "STOPPED":
+                return
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"EMR Serverless application {self._resource_id} did not stop in {_STOP_TIMEOUT} seconds "
+                    f"(state: {state})."
+                )
+            pause = min(_STOP_POLL_INTERVAL, remaining)
+            LOG.debug("Application %s state: %s -- waiting %.1fs", self._resource_id, state, pause)
+            sleep(pause)
