@@ -179,7 +179,9 @@ class FakeGitHubApp(ThreadingHTTPServer):
 
     ``GET /app/installations`` lists ``installations``, and ``GET /app/installations/{id}`` returns one of them, or
     ``org_lookup_status`` if that isn't 200. ``POST /app/installations/{id}/access_tokens`` answers with
-    ``token_status`` and ``token_body``. Every request is recorded in ``requests``.
+    ``token_status`` and ``token_body``, as JSON, or as it is if it is ``bytes``. ``DELETE /installation/token``
+    answers with ``revoke_status``, or closes the connection without an answer if that is ``None``. Every request is
+    recorded in ``requests``.
     """
 
     def __init__(self) -> None:
@@ -187,8 +189,8 @@ class FakeGitHubApp(ThreadingHTTPServer):
         self.installations: List[dict] = [_installation(INSTALLATION_ID, "Organization", ORG)]
         self.org_lookup_status = 200
         self.token_status = 201
-        self.token_body: dict = {"token": TOKEN, "expires_at": "2026-11-26T11:00:00Z"}
-        self.revoke_status = 204
+        self.token_body: Any = {"token": TOKEN, "expires_at": "2026-11-26T11:00:00Z"}
+        self.revoke_status: Optional[int] = 204
         self.requests: List[RecordedRequest] = []
         self.lock = threading.Lock()
 
@@ -229,7 +231,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:  # pylint: disable=invalid-name
         path = self._record()
-        if path == "/installation/token" and self.server.revoke_status == 204:
+        if path == "/installation/token" and self.server.revoke_status is None:
+            self.close_connection = True
+        elif path == "/installation/token" and self.server.revoke_status == 204:
             self.send_response(204)
             self.end_headers()
         elif path == "/installation/token":
@@ -254,7 +258,7 @@ class _Handler(BaseHTTPRequestHandler):
         return request.path
 
     def _respond(self, status: int, body: Any) -> None:
-        payload = json.dumps(body).encode()
+        payload = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
@@ -586,33 +590,115 @@ def test_app_source_org_lookup_error_reaches_caller(fake_github, signer):
 
 REPOSITORIES = ["test-repo"]
 REPOSITORY_PERMISSIONS = {"contents": "write", "issues": "write", "pull_requests": "write"}
+REVOKE = ("DELETE", "/installation/token")
 
 
-def _repository_token(**overrides) -> dict:
-    """GitHub's answer to a token request for REPOSITORIES with REPOSITORY_PERMISSIONS, with ``overrides`` changed."""
+def _repository(name: str, owner: str = ORG) -> dict:
+    """A repository as GitHub lists it in a token's answer, with the fields the check reads."""
+    return {"name": name, "full_name": f"{owner}/{name}"}
+
+
+def _repository_token(names: Optional[List[str]] = None, **overrides) -> dict:
+    """
+    GitHub's answer to a token request for the repositories ``names`` (REPOSITORIES by default) with
+    REPOSITORY_PERMISSIONS, with ``overrides`` changed.
+    """
     body = {
         "token": TOKEN,
         "expires_at": "2026-11-26T11:00:00Z",
         # GitHub adds metadata: read to every token.
         "permissions": {**REPOSITORY_PERMISSIONS, "metadata": "read"},
         "repository_selection": "selected",
-        "repositories": [{"name": "test-repo", "full_name": f"{ORG}/test-repo"}],
+        "repositories": [_repository(name) for name in names or REPOSITORIES],
     }
     body.update(overrides)
     return body
 
 
-def test_app_source_requests_only_the_repositories(fake_github, signer, app_key):
-    fake_github.token_body = _repository_token()
+def _exception_texts(err: BaseException) -> List[str]:
+    """``str()`` and ``repr()`` of ``err`` and of every exception it was raised from or while handling."""
+    texts = []
+    seen = set()
+    current: Optional[BaseException] = err
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        texts += [str(current), repr(current)]
+        current = current.__cause__ or current.__context__
+    return texts
+
+
+@pytest.fixture
+def fresh_session() -> Iterator[None]:
+    """
+    Give the test its own retrying session, without backoff sleeps.
+
+    The module keeps one session for the process; the fixture drops it before and after the test, so that later tests
+    don't get a session without backoff.
+    """
+    ih_github._get_session.cache_clear()
+    try:
+        with mock.patch.object(ih_github, "_RETRY_BACKOFF_FACTOR", 0):
+            yield
+    finally:
+        ih_github._get_session.cache_clear()
+
+
+def test_installation_token_arguments_keep_their_order():
+    """``repositories`` comes last, with a default, so a call written for 1.10 means the same."""
+    for source in (GitHubTokenSource, GitHubAppTokenSource):
+        parameters = inspect.signature(source.installation_token).parameters
+
+        assert list(parameters) == ["self", "github_org_name", "permissions", "repositories"]
+        assert parameters["permissions"].default is None
+        assert parameters["repositories"].default is None
+
+
+@pytest.mark.parametrize("permissions", [None, {"organization_self_hosted_runners": "write"}])
+def test_app_source_repositories_none_sends_what_it_always_sent(fake_github, signer, permissions):
+    """With ``repositories=None``, the request is the one without the argument, and GitHub's answer isn't checked."""
+    fake_github.token_body = _repository_token(repository_selection="all", repositories=None)
+
+    token = GitHubAppTokenSource(APP_ID, signer).installation_token(ORG, permissions=permissions, repositories=None)
+
+    assert token == TOKEN
+    assert fake_github.calls == APP_REQUESTS
+    assert fake_github.requests[-1].body == {"permissions": permissions or {}}
+
+
+def test_request_without_body_is_sent_as_before():
+    """Calls without a body, every call before repositories, reach the session without a ``json`` argument."""
+    session = mock.Mock()
+    with mock.patch.object(ih_github, "_get_session", return_value=session):
+        ih_github._request("GET", "https://api.github.com/app", headers={"Accept": "a"}, timeout=30)
+
+    session.request.assert_called_once_with("GET", "https://api.github.com/app", headers={"Accept": "a"}, timeout=30)
+
+
+def test_request_with_body_sends_it_as_json():
+    session = mock.Mock()
+    with mock.patch.object(ih_github, "_get_session", return_value=session):
+        ih_github._request("POST", "https://api.github.com/app", headers={}, timeout=30, body={"a": ["b"]})
+
+    session.request.assert_called_once_with(
+        "POST", "https://api.github.com/app", headers={}, timeout=30, json={"a": ["b"]}
+    )
+
+
+@pytest.mark.parametrize(
+    "repositories",
+    [pytest.param(["test-repo"], id="one"), pytest.param(["test-repo", "other-repo"], id="two")],
+)
+def test_app_source_requests_only_the_repositories(fake_github, signer, app_key, repositories):
+    fake_github.token_body = _repository_token(repositories)
 
     token = GitHubAppTokenSource(APP_ID, signer).installation_token(
-        ORG, permissions=REPOSITORY_PERMISSIONS, repositories=REPOSITORIES
+        ORG, permissions=REPOSITORY_PERMISSIONS, repositories=repositories
     )
 
     assert token == TOKEN
     assert fake_github.calls == APP_REQUESTS
     token_request = fake_github.requests[-1]
-    assert token_request.body == {"repositories": REPOSITORIES, "permissions": REPOSITORY_PERMISSIONS}
+    assert token_request.body == {"repositories": repositories, "permissions": REPOSITORY_PERMISSIONS}
     assert _claims(token_request.jwt, app_key)["iss"] == str(APP_ID)
 
 
@@ -622,51 +708,218 @@ def test_app_source_repositories_without_permissions(fake_github, signer):
 
     assert GitHubAppTokenSource(APP_ID, signer).installation_token(ORG, repositories=REPOSITORIES) == TOKEN
     assert fake_github.requests[-1].body == {"repositories": REPOSITORIES}
+    assert REVOKE not in fake_github.calls
+
+
+@pytest.mark.parametrize(
+    "permissions",
+    [
+        pytest.param(REPOSITORY_PERMISSIONS, id="without-metadata"),
+        pytest.param({**REPOSITORY_PERMISSIONS, "metadata": "read"}, id="with-metadata-read"),
+    ],
+)
+def test_app_source_accepts_metadata_read(fake_github, signer, permissions):
+    """GitHub adds ``metadata: read`` to every token, whether it lists it or not."""
+    fake_github.token_body = _repository_token(permissions=permissions)
+
+    token = GitHubAppTokenSource(APP_ID, signer).installation_token(
+        ORG, permissions=REPOSITORY_PERMISSIONS, repositories=REPOSITORIES
+    )
+
+    assert token == TOKEN
+    assert REVOKE not in fake_github.calls
+
+
+def test_app_source_compares_repository_names_case_insensitively(fake_github, signer):
+    """GitHub finds a repository whatever the case of its name, and answers with the name as it is spelled."""
+    fake_github.token_body = _repository_token()
+
+    token = GitHubAppTokenSource(APP_ID, signer).installation_token(
+        ORG, permissions=REPOSITORY_PERMISSIONS, repositories=["Test-Repo"]
+    )
+
+    assert token == TOKEN
+    assert fake_github.requests[-1].body["repositories"] == ["Test-Repo"]
+    assert REVOKE not in fake_github.calls
 
 
 @pytest.mark.parametrize(
     "overrides",
     [
         pytest.param({"repository_selection": "all", "repositories": None}, id="all-repositories"),
-        pytest.param({"repositories": [{"name": "test-repo"}, {"name": "other-repo"}]}, id="another-repository"),
-        pytest.param({"repositories": [{"name": "other-repo"}]}, id="other-repository"),
+        pytest.param({"repository_selection": "all"}, id="selection-all"),
+        pytest.param({"repository_selection": None}, id="no-selection"),
+        pytest.param({"repositories": []}, id="no-repository"),
+        pytest.param({"repositories": None}, id="repositories-missing"),
+        pytest.param({"repositories": "test-repo"}, id="repositories-not-a-list"),
+        pytest.param({"repositories": [_repository("test-repo"), _repository("other-repo")]}, id="another-repository"),
+        pytest.param({"repositories": [_repository("other-repo")]}, id="other-repository"),
+        pytest.param({"repositories": [_repository("test-repo", owner="other-org")]}, id="other-owner"),
+        pytest.param({"repositories": [_repository("test-repo")] * 2}, id="repository-twice"),
+        pytest.param({"repositories": [{"name": "test-repo"}]}, id="repository-without-full-name"),
+        pytest.param({"repositories": ["test-org/test-repo"]}, id="repository-not-an-object"),
         pytest.param({"permissions": {**REPOSITORY_PERMISSIONS, "workflows": "write"}}, id="more-permissions"),
         pytest.param({"permissions": {"contents": "write"}}, id="fewer-permissions"),
+        pytest.param({"permissions": {**REPOSITORY_PERMISSIONS, "contents": "read"}}, id="other-access"),
+        pytest.param({"permissions": {**REPOSITORY_PERMISSIONS, "metadata": "write"}}, id="metadata-write"),
+        pytest.param({"permissions": None}, id="permissions-missing"),
+        pytest.param({"permissions": ["contents"]}, id="permissions-not-an-object"),
     ],
 )
 def test_app_source_revokes_a_token_other_than_requested(fake_github, signer, overrides):
     fake_github.token_body = _repository_token(**overrides)
 
-    with pytest.raises(IHGitHubTokenScopeError) as err:
+    with pytest.raises(IHGitHubTokenScopeError, match="it was revoked") as err:
         GitHubAppTokenSource(APP_ID, signer).installation_token(
             ORG, permissions=REPOSITORY_PERMISSIONS, repositories=REPOSITORIES
         )
 
-    revoke = fake_github.requests[-1]
-    assert (revoke.method, revoke.path) == ("DELETE", "/installation/token")
-    assert revoke.headers["authorization"] == f"token {TOKEN}"
-    assert TOKEN not in str(err.value)
+    assert fake_github.calls == [*APP_REQUESTS, REVOKE]
+    # Revoked as the token itself: GitHub revokes the token a request is authenticated with.
+    assert fake_github.requests[-1].headers["authorization"] == f"token {TOKEN}"
+    for text in _exception_texts(err.value):
+        assert TOKEN not in text
 
 
-def test_app_source_says_when_revoking_fails(fake_github, signer):
+def test_app_source_without_permissions_revokes_other_repositories(fake_github, signer):
     fake_github.token_body = _repository_token(repository_selection="all", repositories=None)
-    fake_github.revoke_status = 403
 
-    with pytest.raises(IHGitHubTokenScopeError, match="not revoked") as err:
+    with pytest.raises(IHGitHubTokenScopeError, match="it was revoked"):
         GitHubAppTokenSource(APP_ID, signer).installation_token(ORG, repositories=REPOSITORIES)
 
-    assert TOKEN not in str(err.value)
+    assert fake_github.calls == [*APP_REQUESTS, REVOKE]
 
 
-def test_app_source_repository_token_error_reaches_caller(fake_github, signer):
-    fake_github.token_status = 422
-    fake_github.token_body = {"message": "There is at least one repository that does not exist or is not accessible"}
+@pytest.mark.parametrize("revoke_status", [403, 404, 200])
+def test_app_source_says_when_revoking_fails(fake_github, signer, revoke_status):
+    """Only GitHub's 204 means the token was revoked; the scope error is raised either way."""
+    fake_github.token_body = _repository_token(repository_selection="all", repositories=None)
+    fake_github.revoke_status = revoke_status
+
+    with pytest.raises(IHGitHubTokenScopeError, match=f"not revoked: GitHub answered {revoke_status}") as err:
+        GitHubAppTokenSource(APP_ID, signer).installation_token(ORG, repositories=REPOSITORIES)
+
+    assert fake_github.calls == [*APP_REQUESTS, REVOKE]
+    for text in _exception_texts(err.value):
+        assert TOKEN not in text
+
+
+def test_app_source_says_when_revoking_gets_no_answer(fake_github, signer, fresh_session):
+    """A revoke that gets no answer, after the session's retries, still raises the scope error."""
+    fake_github.token_body = _repository_token(repository_selection="all", repositories=None)
+    fake_github.revoke_status = None
+
+    with pytest.raises(IHGitHubTokenScopeError, match="not revoked: ConnectionError") as err:
+        GitHubAppTokenSource(APP_ID, signer).installation_token(ORG, repositories=REPOSITORIES)
+
+    assert fake_github.calls == [*APP_REQUESTS, *[REVOKE] * (ih_github._RETRY_TOTAL + 1)]
+    for text in _exception_texts(err.value):
+        assert TOKEN not in text
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        (401, "A JSON web token could not be decoded"),
+        (403, "Resource not accessible by integration"),
+        (404, "Not Found"),
+        (422, "There is at least one repository that does not exist or is not accessible to the parent installation."),
+    ],
+)
+def test_app_source_repository_token_error_reaches_caller(fake_github, signer, status, message):
+    fake_github.token_status = status
+    fake_github.token_body = {"message": message}
+
+    with pytest.raises(HTTPError) as err:
+        GitHubAppTokenSource(APP_ID, signer).installation_token(
+            ORG, permissions=REPOSITORY_PERMISSIONS, repositories=REPOSITORIES
+        )
+
+    assert err.value.response.status_code == status
+    assert err.value.response.json() == {"message": message}
+    assert fake_github.calls == APP_REQUESTS
+
+
+def test_app_source_repositories_org_lookup_error_reaches_caller(fake_github, signer):
+    fake_github.org_lookup_status = 404
 
     with pytest.raises(HTTPError) as err:
         GitHubAppTokenSource(APP_ID, signer).installation_token(ORG, repositories=REPOSITORIES)
 
-    assert err.value.response.status_code == 422
-    assert "DELETE" not in [request.method for request in fake_github.requests]
+    assert err.value.response.status_code == 404
+    assert fake_github.calls == APP_REQUESTS[:2]
+
+
+def test_app_source_repositories_kms_error_reaches_caller(fake_github, app_key):
+    kms = FakeKMS(app_key.private_key, error_code="AccessDeniedException")
+    with mock.patch.object(ih_github, "get_client", return_value=kms):
+        with pytest.raises(ClientError) as err:
+            GitHubAppTokenSource(APP_ID, KMSSigner(KEY_ARN, region=REGION)).installation_token(
+                ORG, repositories=REPOSITORIES
+            )
+
+    assert err.value.response["Error"]["Code"] == "AccessDeniedException"
+    assert fake_github.requests == []
+
+
+@pytest.mark.parametrize(
+    "token_body",
+    [
+        pytest.param({"expires_at": "2026-11-26T11:00:00Z"}, id="no-token"),
+        pytest.param(_repository_token(token=""), id="empty-token"),
+        pytest.param(_repository_token(token=None), id="null-token"),
+        pytest.param(_repository_token(token=42), id="token-not-a-string"),
+        pytest.param([TOKEN], id="not-an-object"),
+        pytest.param(b'{"token": "' + TOKEN.encode(), id="not-json"),
+    ],
+)
+def test_app_source_answer_without_a_token(fake_github, signer, token_body):
+    """Without a token in GitHub's answer there is nothing to check or revoke; the caller gets no token."""
+    fake_github.token_body = token_body
+
+    with pytest.raises(RuntimeError, match="has no token") as err:
+        GitHubAppTokenSource(APP_ID, signer).installation_token(ORG, repositories=REPOSITORIES)
+
+    assert fake_github.calls == APP_REQUESTS
+    for text in _exception_texts(err.value):
+        assert TOKEN not in text
+
+
+@pytest.mark.parametrize(
+    ("repositories", "error", "message"),
+    [
+        pytest.param([], ValueError, "repositories is empty", id="empty"),
+        pytest.param(["test-org/test-repo"], ValueError, "without the owner", id="owner-name"),
+        pytest.param(["test-repo", "test-org/other-repo"], ValueError, "without the owner", id="one-owner-name"),
+        pytest.param([""], ValueError, "without the owner", id="empty-name"),
+        pytest.param(["test repo"], ValueError, "without the owner", id="space"),
+        pytest.param([None], ValueError, "without the owner", id="none"),
+        pytest.param([42], ValueError, "without the owner", id="number"),
+        pytest.param("test-repo", TypeError, "a list of names", id="string"),
+    ],
+)
+def test_app_source_refuses_repositories_before_any_request(
+    fake_github, kms_get_client, fake_kms, repositories, error, message
+):
+    """Bad ``repositories`` are refused before anything is signed or sent: never "every repository"."""
+    with pytest.raises(error, match=message):
+        GitHubAppTokenSource(APP_ID, KMSSigner(KEY_ARN, region=REGION)).installation_token(
+            ORG, permissions=REPOSITORY_PERMISSIONS, repositories=repositories
+        )
+
+    assert fake_kms.calls == []
+    assert fake_github.requests == []
+
+
+def test_token_source_without_repositories_refuses_them():
+    """A source written against 1.10's interface, without ``repositories``, refuses them rather than ignoring them."""
+
+    class StaticTokenSource(GitHubTokenSource):
+        def installation_token(self, github_org_name: str, permissions: Optional[dict] = None) -> str:
+            return "token"
+
+    with pytest.raises(TypeError, match="repositories"):
+        StaticTokenSource().installation_token(ORG, repositories=REPOSITORIES)  # pylint: disable=unexpected-keyword-arg
 
 
 def test_kms_client_created_once_for_two_tokens(fake_github, kms_get_client, fake_kms):
@@ -681,21 +934,55 @@ def test_kms_client_created_once_for_two_tokens(fake_github, kms_get_client, fak
 
 
 @pytest.mark.parametrize(
-    "scope",
-    [{}, {"permissions": REPOSITORY_PERMISSIONS, "repositories": REPOSITORIES}],
-    ids=["installation", "repositories"],
+    ("scope", "overrides", "revoke_status", "error"),
+    [
+        pytest.param({}, {}, 204, None, id="installation"),
+        pytest.param({"repositories": REPOSITORIES}, {}, 204, None, id="repositories"),
+        pytest.param(
+            {"repositories": REPOSITORIES},
+            {"repository_selection": "all", "repositories": None},
+            204,
+            IHGitHubTokenScopeError,
+            id="revoked",
+        ),
+        pytest.param(
+            {"repositories": REPOSITORIES},
+            {"repository_selection": "all", "repositories": None},
+            403,
+            IHGitHubTokenScopeError,
+            id="not-revoked",
+        ),
+    ],
 )
-def test_no_key_jwt_or_token_in_logs(fake_github, signer, app_key, caplog, scope):
+def test_no_key_jwt_or_token_in_logs(
+    fake_github, signer, app_key, caplog, scope, overrides, revoke_status, error
+):  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    if scope:
+        # PyGithub never sees a token for some repositories, so its logger stays at DEBUG too.
+        caplog.set_level(logging.DEBUG, logger="github")
+    else:
+        # PyGithub logs response bodies, the token among them, on the github logger at DEBUG (2.11 and later), as the
+        # class's note says; conftest's setup_logging() puts the root logger at DEBUG. This test is about our own
+        # logs.
+        caplog.set_level(logging.INFO, logger="github")
+    # set_level() also sets the level of caplog's handler, so the last call keeps it at DEBUG: every DEBUG record of
+    # the other loggers is captured.
+    caplog.set_level(logging.DEBUG, logger="urllib3")
     caplog.set_level(logging.DEBUG, logger="infrahouse_core")
-    # PyGithub logs response bodies, the token among them, on the github logger at DEBUG (2.11 and later), as the
-    # class's note says; conftest's setup_logging() puts the root logger at DEBUG. This test is about our own logs.
-    caplog.set_level(logging.INFO, logger="github")
-    fake_github.token_body = _repository_token()
+    caplog.set_level(logging.DEBUG)
+    fake_github.token_body = _repository_token(**overrides)
+    fake_github.revoke_status = revoke_status
 
-    token = GitHubAppTokenSource(APP_ID, signer).installation_token(ORG, **scope)
+    if error is None:
+        token = GitHubAppTokenSource(APP_ID, signer).installation_token(ORG, **scope)
+    else:
+        with pytest.raises(error):
+            GitHubAppTokenSource(APP_ID, signer).installation_token(ORG, **scope)
+        token = TOKEN
 
-    jwts = [request.jwt for request in fake_github.requests]
+    jwts = [request.jwt for request in fake_github.requests if request.method != "DELETE"]
     assert jwts
+    assert any(record.levelno == logging.DEBUG for record in caplog.records)
     for secret in [token, app_key.pem, *jwts, *(j.rsplit(".", 1)[1] for j in jwts)]:
         assert secret not in caplog.text
 
