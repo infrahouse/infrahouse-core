@@ -12,4 +12,8 @@ class IHCoreException(Exception):
 
 
 class IHGitHubTokenScopeError(IHCoreException):
-    """GitHub granted an installation token for other repositories or with other permissions than requested."""
+    """
+    GitHub granted an installation token for other repositories or with other permissions than requested.
+
+    The token was revoked, or the message says it was not. The message never holds the token.
+    """
