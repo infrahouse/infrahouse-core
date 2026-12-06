@@ -252,6 +252,21 @@ JWT with a signer. ``KMSSigner`` signs with ``kms:Sign``, so the App's private k
     token = source.installation_token("my-org", permissions={"organization_self_hosted_runners": "write"})
     actions = GitHubActions(GitHubAuth(token=token, org="my-org"))
 
+For a token that reaches some repositories only, name them without the owner. GitHub's answer is checked: a token
+that reaches other repositories, or has other permissions than requested, is revoked, and
+``infrahouse_core.exceptions.IHGitHubTokenScopeError`` is raised.
+
+.. code-block:: python
+
+    token = source.installation_token(
+        "my-org",
+        permissions={"contents": "write", "pull_requests": "write"},
+        repositories=["my-repo"],
+    )
+
+Without ``repositories`` the token reaches every repository of the installation. An empty list is refused rather than
+taken for all of them, and so is a name with its owner (``my-org/my-repo``).
+
 The KMS key must have key spec ``RSA_2048`` and key usage ``SIGN_VERIFY``, with its key material imported from the
 App's private key (``Origin=EXTERNAL``). GitHub generates the App key and doesn't accept one made elsewhere, so the key
 can't be generated in KMS.

@@ -137,9 +137,15 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   token storage. GitHub App installation tokens come from a `GitHubTokenSource`: `GitHubAppTokenSource` signs the
   App JWT with a `JWTSigner`, either `KMSSigner` (`kms:Sign`, the key stays in KMS) or `PEMSecretSigner` (PEM in
   Secrets Manager). `get_tmp_token()` is the PEM-signed source behind the original signature.
-  `installation_token(repositories=[...])` asks for a token for those repositories only, through the module's own
-  session (PyGithub can't): a token GitHub grants for other repositories, or with other permissions than requested
-  (`metadata: read` aside), is revoked and `IHGitHubTokenScopeError` raised
+  `installation_token(repositories=[...])` asks for a token for those repositories only (names without the owner),
+  through the module's own session (PyGithub can't). `None`, the default, changes nothing. Before anything is signed,
+  `[]` (GitHub would take it for every repository), `owner/name` or another non-name raises `ValueError`, a string
+  `TypeError`. GitHub's answer is checked, repositories by `full_name` (`<org>/<name>`) ignoring case, as GitHub does:
+  a token for other repositories, or with other permissions than requested (`metadata: read` aside; with
+  `permissions=None` only the repositories), is revoked as itself, where only GitHub's 204 counts, and
+  `IHGitHubTokenScopeError` raised (`infrahouse_core.exceptions`, under `IHCoreException`), its message saying whether
+  the revoke worked. An answer without a token raises `RuntimeError`. No message, repr or log holds the token. A
+  `GitHubTokenSource` that can't limit a token to repositories raises `NotImplementedError` for them, never ignores them
 - `registration_token_delivery/` - Runner registration token delivery over SSM (SEC-46 slice 3). `protocol.py`
   holds the paths and the exit codes, and `DeliveryProtocol` builds the two commands the sender runs on the instance.
   The SSM agent runs `AWS-RunShellScript` with `sh` (dash on Ubuntu) and the scripts are bash, so each command is
