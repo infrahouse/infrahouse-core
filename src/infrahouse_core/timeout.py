@@ -1,8 +1,10 @@
 """
 InfraHouse timeout module.
 
-:func:`timeout` is kept for the code that already uses it. Nothing in infrahouse-core does: its waits that call AWS
-keep a deadline on :func:`time.monotonic` instead (e.g. ``EC2Instance.execute_command()``).
+:func:`timeout` is kept for the code that already uses it. Nothing in infrahouse-core does. These waits, which call
+AWS, keep a deadline on :func:`time.monotonic` instead: ``EC2Instance.execute_command()``'s two (send and execution),
+the waits in ``CloudFrontDistribution.delete()`` and ``EMRServerlessApplication.delete()``,
+``EC2Instance.wait_for_bootstrap()`` and the mount-target wait in ``EFSFileSystem.delete()``.
 """
 
 import signal
