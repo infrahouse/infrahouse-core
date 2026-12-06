@@ -877,8 +877,48 @@ def test_app_source_answer_without_a_token(fake_github, signer, token_body):
     """Without a token in GitHub's answer there is nothing to check or revoke; the caller gets no token."""
     fake_github.token_body = token_body
 
-    with pytest.raises(RuntimeError, match="has no token") as err:
+    with pytest.raises(RuntimeError, match="has no usable token") as err:
         GitHubAppTokenSource(APP_ID, signer).installation_token(ORG, repositories=REPOSITORIES)
+
+    assert fake_github.calls == APP_REQUESTS
+    for text in _exception_texts(err.value):
+        assert TOKEN not in text
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        pytest.param(TOKEN + "\n", id="ends-in-lf"),
+        pytest.param(TOKEN + "\r", id="ends-in-cr"),
+        pytest.param(TOKEN + "\r\n", id="ends-in-crlf"),
+        pytest.param(TOKEN + "\nX", id="contains-lf"),
+        pytest.param(TOKEN[:8] + "\r" + TOKEN[8:], id="contains-cr"),
+        pytest.param(TOKEN + "\u2603", id="not-latin-1"),
+        pytest.param(TOKEN + "\u00e9", id="not-ascii"),
+        pytest.param(TOKEN + " x", id="contains-space"),
+        pytest.param(" " + TOKEN, id="starts-with-space"),
+        pytest.param(TOKEN + "\t", id="ends-in-tab"),
+    ],
+)
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({}, id="as-requested"),
+        pytest.param({"repository_selection": "all", "repositories": None}, id="differing"),
+    ],
+)
+def test_app_source_refuses_a_token_that_cant_be_a_header(fake_github, signer, token, overrides):
+    """
+    A token that isn't all visible ASCII characters can't be sent in an ``Authorization`` header, so it can't be
+    revoked either: http.client or requests would refuse it with an error that quotes it. It counts as no usable token,
+    whatever the answer's scope, and the caller never gets it.
+    """
+    fake_github.token_body = _repository_token(token=token, **overrides)
+
+    with pytest.raises(RuntimeError, match="has no usable token") as err:
+        GitHubAppTokenSource(APP_ID, signer).installation_token(
+            ORG, permissions=REPOSITORY_PERMISSIONS, repositories=REPOSITORIES
+        )
 
     assert fake_github.calls == APP_REQUESTS
     for text in _exception_texts(err.value):
