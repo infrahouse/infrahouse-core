@@ -22,7 +22,6 @@ from infrahouse_core.aws.exceptions import (
     IHBootstrapUnknown,
     IHEC2InstanceNotFound,
 )
-from infrahouse_core.timeout import timeout
 from infrahouse_core.validation import (
     validate_instance_id,
     validate_region,
@@ -331,6 +330,12 @@ class EC2Instance:
         """
         Execute a command on the EC2 instance via SSM.
 
+        Both timeouts are deadlines on :func:`time.monotonic`, checked after every SSM call, so they hold when the
+        time runs out during a call, and outside the main thread. No sleep goes past a deadline; time can run
+        over by the one call in flight when the deadline passes, which botocore's connect and read timeouts and
+        retries bound. A result read before the check wins: a command that was sent, or that finished, is not
+        turned into a timeout.
+
         :param command: The command to execute.
         :type command: str
         :param send_timeout: Time in seconds to attempt to send a command.
@@ -339,6 +344,10 @@ class EC2Instance:
         :param execution_timeout: Time in seconds to wait for the command to complete.
         :type execution_timeout: int
         :return: A tuple containing the exit code, standard output, and standard error.
+        :raise TimeoutError: when SSM still can't send the command after ``send_timeout`` seconds, or the command
+            hasn't finished after ``execution_timeout`` seconds. The message names the instance, and the command ID
+            once there is one.
+        :raise RuntimeError: when the instance is terminated or shutting down, so SSM will never reach it.
 
         Example::
 
@@ -378,10 +387,11 @@ class EC2Instance:
         ``cloud-init status --long`` and a tail of
         ``/var/log/cloud-init-output.log`` collected from the instance.
         """
-        # A deadline rather than the timeout() context manager on purpose:
-        # timeout() is SIGALRM based and execute_command() uses it internally,
-        # so the inner alarm would cancel the outer one and the wait would
-        # never expire.
+        # A deadline, like execute_command()'s own waits, rather than the
+        # SIGALRM-based timeout(): an alarm that fires during an AWS API call
+        # is lost (urllib3 takes its TimeoutError for a socket timeout and
+        # botocore retries the call, issue #189), nested alarms cancel each
+        # other, and signal.signal() works only in the main thread.
         deadline = monotonic() + timeout_seconds
         while True:
             status = self.cloud_init_status
@@ -472,9 +482,10 @@ class EC2Instance:
     def _send_command(self, command: str, send_timeout: int = 600) -> str:
         """
         Send a command to the instance via SSM, retrying with exponential backoff
-        if the instance is not ready (indicated by an 'InvalidInstanceId' error).
+        while the instance is not ready (indicated by an 'InvalidInstanceId' error).
 
-        The method will retry up to a maximum number of attempts before raising a TimeoutError.
+        ``send_timeout`` is a deadline on :func:`time.monotonic`, checked after every ``InvalidInstanceId``, and no
+        sleep goes past it. A ``SendCommand`` that returns a command ID wins, even after the deadline.
 
         :param command: The command to send.
         :type command: str
@@ -482,90 +493,110 @@ class EC2Instance:
             Instances coming back from hibernation may take about 5 minutes.
         :type send_timeout: int
         :return: The command ID of the sent command.
+        :raise TimeoutError: when SSM still answers ``InvalidInstanceId`` after ``send_timeout`` seconds.
+        :raise RuntimeError: when the instance is terminated or shutting down.
         """
+        # A deadline, not the SIGALRM-based timeout(): an alarm that fires during
+        # send_command() is taken for a socket timeout, botocore retries the call,
+        # and the one-shot alarm never fires again (issue #189).
+        deadline = monotonic() + send_timeout  # it takes about 5 minutes to wake SSM agent
         delay = 3  # initial delay in seconds
-        with timeout(send_timeout):  # it takes about 5 minutes to wake SSM agent
-            while True:
-                try:
-                    # If the instance is not ready yet, the SSM client will raise an
-                    # InvalidInstanceId error. We catch this error and retry until
-                    # the instance is ready.
-                    response = self.ssm_client.send_command(
-                        InstanceIds=[self.instance_id],
-                        DocumentName="AWS-RunShellScript",
-                        Parameters={"commands": [command]},
-                    )
-                    command_id = response["Command"]["CommandId"]
-                    LOG.info("Command sent. ID: %s", command_id)
-                    return command_id
+        while True:
+            try:
+                # If the instance is not ready yet, the SSM client will raise an
+                # InvalidInstanceId error. We catch this error and retry until
+                # the instance is ready.
+                response = self.ssm_client.send_command(
+                    InstanceIds=[self.instance_id],
+                    DocumentName="AWS-RunShellScript",
+                    Parameters={"commands": [command]},
+                )
+                command_id = response["Command"]["CommandId"]
+                LOG.info("Command sent. ID: %s", command_id)
+                return command_id
 
-                except ClientError as e:
-                    if e.response["Error"]["Code"] == "InvalidInstanceId":
-                        # Check if the instance is terminated — no point retrying
-                        state = self.state
-                        if state in ("terminated", "shutting-down"):
-                            raise RuntimeError(
-                                f"Instance {self.instance_id} is {state} — SSM will never connect"
-                            ) from e
-                        LOG.warning("Instance is not ready yet. Retrying in %d seconds.", delay)
-                        sleep(delay)
-                        delay = min(delay * 2, 30)  # increase delay exponentially, capped at 30 seconds
-                        continue
+            except ClientError as e:
+                if e.response["Error"]["Code"] == "InvalidInstanceId":
+                    # Check if the instance is terminated — no point retrying
+                    state = self.state
+                    if state in ("terminated", "shutting-down"):
+                        raise RuntimeError(f"Instance {self.instance_id} is {state} — SSM will never connect") from e
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"SSM could not send a command to {self.instance_id} in {send_timeout} seconds: "
+                            "it still answers InvalidInstanceId (the instance or its SSM agent is not ready)."
+                        ) from e
+                    pause = min(delay, remaining)
+                    LOG.warning("Instance is not ready yet. Retrying in %.1f seconds.", pause)
+                    sleep(pause)
+                    delay = min(delay * 2, 30)  # increase delay exponentially, capped at 30 seconds
+                    continue
 
-                    raise  # Re-raise other unexpected exceptions
+                raise  # Re-raise other unexpected exceptions
 
     def _wait_for_command(self, command_id: str, execution_timeout: int = 60) -> tuple[int, str, str]:
         """
         Wait for the command to finish and return the exit code, standard output,
         and standard error.
 
-        The method will retry up to a maximum number of attempts before raising a TimeoutError.
+        ``execution_timeout`` is a deadline on :func:`time.monotonic`, checked after every ``GetCommandInvocation``,
+        ``InvocationDoesNotExist`` included, and no sleep goes past it. A finished command wins, even when its
+        status is read after the deadline.
 
         :param command_id: The command ID of the sent command.
         :type command_id: str
         :param execution_timeout: Time in seconds to wait for the command to finish.
         :type execution_timeout: int
         :return: A tuple containing the exit code, standard output, and standard error.
+        :raise TimeoutError: when the command hasn't finished after ``execution_timeout`` seconds.
         """
+        # A deadline, not the SIGALRM-based timeout(): see _send_command().
+        deadline = monotonic() + execution_timeout
         delay = 1  # initial delay in seconds
-        # Wait for the command to finish
-        with timeout(execution_timeout):
-            while True:
-                try:
-                    invocation = self.ssm_client.get_command_invocation(
-                        CommandId=command_id,
-                        InstanceId=self.instance_id,
-                    )
-                    status = invocation["Status"]
-                    LOG.info("Current status: %s", status)
-
-                    if CommandStatus(status) in [
-                        CommandStatus.SUCCESS,
-                        CommandStatus.FAILED,
-                        CommandStatus.TIMED_OUT,
-                        CommandStatus.CANCELLED,
-                    ]:
-                        # Check exit code and output
-                        exit_code = int(invocation["ResponseCode"])
-                        stdout = invocation["StandardOutputContent"]
-                        stderr = invocation["StandardErrorContent"]
-
-                        LOG.debug("Exit code: %d", exit_code)
-
-                        if exit_code != 0:
-                            LOG.error("Command failed with exit code %d", exit_code)
-
-                        getattr(LOG, "error" if exit_code != 0 else "debug")("STDOUT:\n%s", stdout)
-                        getattr(LOG, "error" if exit_code != 0 else "debug")("STDERR:\n%s", stderr)
-                        return exit_code, stdout, stderr
-
-                    sleep(delay)
-                    delay = min(delay * 2, 30)  # increase delay exponentially, capped at 30 seconds
-
-                except ClientError as e:
-                    if e.response["Error"]["Code"] == "InvocationDoesNotExist":
-                        LOG.warning("Invocation not yet available. Retrying.")
-                        sleep(0.1)
-                        continue
-
+        while True:
+            try:
+                invocation = self.ssm_client.get_command_invocation(
+                    CommandId=command_id,
+                    InstanceId=self.instance_id,
+                )
+            except ClientError as e:
+                if e.response["Error"]["Code"] != "InvocationDoesNotExist":
                     raise  # Re-raise other unexpected exceptions
+                LOG.warning("Invocation not yet available. Retrying.")
+                status = "InvocationDoesNotExist"
+                pause = 0.1
+            else:
+                status = invocation["Status"]
+                LOG.info("Current status: %s", status)
+
+                if CommandStatus(status) in [
+                    CommandStatus.SUCCESS,
+                    CommandStatus.FAILED,
+                    CommandStatus.TIMED_OUT,
+                    CommandStatus.CANCELLED,
+                ]:
+                    # Check exit code and output
+                    exit_code = int(invocation["ResponseCode"])
+                    stdout = invocation["StandardOutputContent"]
+                    stderr = invocation["StandardErrorContent"]
+
+                    LOG.debug("Exit code: %d", exit_code)
+
+                    if exit_code != 0:
+                        LOG.error("Command failed with exit code %d", exit_code)
+
+                    getattr(LOG, "error" if exit_code != 0 else "debug")("STDOUT:\n%s", stdout)
+                    getattr(LOG, "error" if exit_code != 0 else "debug")("STDERR:\n%s", stderr)
+                    return exit_code, stdout, stderr
+
+                pause = delay
+                delay = min(delay * 2, 30)  # increase delay exponentially, capped at 30 seconds
+
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Command {command_id} on {self.instance_id} did not finish in {execution_timeout} seconds "
+                    f"(last status: {status})."
+                )
+            sleep(min(pause, remaining))
