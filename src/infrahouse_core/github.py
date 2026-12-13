@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from functools import cache
 from logging import getLogger
 from time import monotonic
-from typing import Iterator, List, NoReturn, Optional, Union
+from typing import Iterable, Iterator, List, NoReturn, Optional, Union
 
 from github import GithubIntegration
 from github.Auth import AppAuth
@@ -360,31 +360,45 @@ class GitHubActions:
         """
         return self._get_github_runners()
 
-    def deregister_runner(self, runner: GitHubActionsRunner):
+    def deregister_runner(self, runner: GitHubActionsRunner) -> None:
         """
-        De-register a self-hosted runner from the GitHub organization.
+        Remove a self-hosted runner's registration from the GitHub organization.
 
-        Issues ``DELETE /orgs/{org}/actions/runners/{runner_id}`` and raises
-        if GitHub returns a non-2xx response. The caller is responsible for
-        stopping the runner process and terminating its host; this method
-        only removes GitHub's record of the runner.
+        The caller is responsible for stopping the runner process and
+        terminating its host. Use :meth:`deregister_runners` to remove
+        multiple runners from a paginated listing.
 
-        Transient failures are retried (see the module docstring). If GitHub
-        removed the runner but the response was lost, the retry gets 404, so
-        this method raises ``HTTPError`` even though the runner is gone.
-
-        :param runner: The runner to de-register.
-        :type runner: GitHubActionsRunner
-        :raises requests.HTTPError: If the GitHub API returns a non-2xx status
-            (for example, 404 if the runner was already removed).
+        :param runner: The runner to deregister.
+        :raises IHGitHubRunnerNotFound: If GitHub returns 404, including
+            when it removed the runner but the response was lost and the
+            retry found it gone.
+        :raises requests.HTTPError: For other HTTP errors after retries.
         """
-        response = _request(
-            "DELETE",
-            f"{_GITHUB_API_URL}/orgs/{self._github.org}/actions/runners/{runner.runner_id}",
-            headers=self._github_headers,
-            timeout=30,
-        )
-        response.raise_for_status()
+        self._deregister_runner_by_id(runner.runner_id)
+
+    def deregister_runners(self, runners: Iterable[GitHubActionsRunner]) -> None:
+        """
+        Collect runner IDs in input order, then deregister each runner.
+
+        Consuming the iterable first keeps this sweep's deletes from
+        shifting later pages. Concurrent changes can still cause misses.
+        A filtered listing needs one page of metadata plus one ID per
+        match. If listing or filtering fails, no DELETE is sent.
+
+        A runner already gone counts as removed. Any other failure stops
+        the sweep and leaves earlier deletions in place.
+
+        :param runners: Runners to deregister, such as the iterator from
+            :meth:`find_runners_by_label`.
+        :raises requests.HTTPError: For DELETE errors other than 404,
+            including 422 if a runner is busy.
+        """
+        runner_ids = [runner.runner_id for runner in runners]
+        for runner_id in runner_ids:
+            try:
+                self._deregister_runner_by_id(runner_id)
+            except IHGitHubRunnerNotFound:
+                continue
 
     def ensure_registration_token(self, registration_token_secret: str, present=True):
         """
@@ -438,6 +452,27 @@ class GitHubActions:
             "X-GitHub-Api-Version": "2022-11-28",
         }
 
+    def _deregister_runner_by_id(self, runner_id: int) -> None:
+        """
+        Delete a runner registration without fetching its metadata.
+
+        :param runner_id: The numeric ID of the runner to deregister.
+        :raises IHGitHubRunnerNotFound: If GitHub returns 404 for this runner.
+        :raises requests.HTTPError: For other HTTP errors after retries.
+        """
+        response = _request(
+            "DELETE",
+            f"{_GITHUB_API_URL}/orgs/{self._github.org}/actions/runners/{runner_id}",
+            headers=self._github_headers,
+            timeout=30,
+        )
+        try:
+            response.raise_for_status()
+        except HTTPError as err:
+            if response.status_code == 404:
+                raise IHGitHubRunnerNotFound(str(err), response=response) from err
+            raise
+
     def _get_github_runners(self) -> Iterator[GitHubActionsRunner]:
         """
         Yield runners from the GitHub API one page at a time.
@@ -451,7 +486,7 @@ class GitHubActions:
         :rtype: Iterator[GitHubActionsRunner]
         :raises ValueError: If a paginated response is missing the ``runners`` key.
         """
-        url = f"{_GITHUB_API_URL}/orgs/{self._github.org}/actions/runners"
+        url = f"{_GITHUB_API_URL}/orgs/{self._github.org}/actions/runners?per_page=100"
         while url:
             # Each page is its own request with its own retries, so a retried page is still yielded once.
             response = _request("GET", url, headers=self._github_headers, timeout=10)
