@@ -33,12 +33,13 @@ import base64
 import json
 import re
 from abc import ABC, abstractmethod
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import cache
 from logging import getLogger
+from time import monotonic
 from typing import Iterator, List, NoReturn, Optional, Union
 
-from cached_property import cached_property_with_ttl
 from github import GithubIntegration
 from github.Auth import AppAuth
 from github.Consts import DEFAULT_JWT_ALGORITHM, MAX_JWT_EXPIRY
@@ -50,7 +51,7 @@ from urllib3.util import Retry
 
 from infrahouse_core.aws import get_client
 from infrahouse_core.aws.secretsmanager import Secret
-from infrahouse_core.exceptions import IHGitHubTokenScopeError
+from infrahouse_core.exceptions import IHGitHubRunnerNotFound, IHGitHubTokenScopeError
 
 LOG = getLogger(__name__)
 
@@ -110,11 +111,18 @@ class GitHubActionsRunner:
     """
     Represents a GitHub Actions self-hosted runner instance.
 
-    Provides access to runner metadata such as status, labels, and instance ID,
-    fetched dynamically via the GitHub API.
+    The runner ID, name, OS, labels and derived instance ID stay fixed for
+    the lifetime of this object. A list entry supplies the initial snapshot
+    without another request. With only an ID, the first read of any other
+    property fetches the snapshot and live state together.
+
+    :attr:`status` and :attr:`busy` share a cache and can lag GitHub by up
+    to 10 seconds. After expiry, the next read of either fetches both by
+    runner ID. Call :meth:`refresh` to bypass the cache. Any lookup by ID
+    that returns 404 raises :class:`~infrahouse_core.exceptions.IHGitHubRunnerNotFound`.
     """
 
-    def __init__(self, runner_id: int, github: GitHubAuth, runner_data: Optional[dict] = None):
+    def __init__(self, runner_id: int, github: GitHubAuth, runner_data: Optional[dict] = None) -> None:
         """
         Initialize the GitHubActionsRunner.
 
@@ -122,12 +130,14 @@ class GitHubActionsRunner:
         :type runner_id: int
         :param github: Authentication object containing token and org name.
         :type github: GitHubAuth
-        :param runner_data: Optional runner data to avoid an extra API call.
+        :param runner_data: Optional list entry that starts the live state cache at construction.
         :type runner_data: dict
         """
         self._runner_id = runner_id
         self._github = github
-        self.__runner_data = runner_data
+        self._initial_data = deepcopy(runner_data)
+        self._live_data = self._initial_data
+        self._fetched_at = monotonic()
 
     @property
     def runner_id(self) -> int:
@@ -142,17 +152,18 @@ class GitHubActionsRunner:
     @property
     def busy(self) -> bool:
         """
-        Indicates whether the runner is currently executing a job.
+        Whether the runner is executing a job, cached with :attr:`status` for up to 10 seconds.
 
         :return: True if the runner is busy, False otherwise.
         :rtype: bool
+        :raises IHGitHubRunnerNotFound: If GitHub returns 404 when fetching the runner.
         """
         return self._runner_data["busy"]
 
     @property
-    def instance_id(self) -> str:
+    def instance_id(self) -> Optional[str]:
         """
-        Extract the EC2 instance ID from the runner's labels.
+        Extract the EC2 instance ID from the original label snapshot.
 
         :return: The instance ID if found, otherwise None.
         :rtype: str or None
@@ -162,12 +173,15 @@ class GitHubActionsRunner:
     @property
     def labels(self) -> List[str]:
         """
-        List all labels assigned to the runner.
+        Return the labels from the list entry or the first successful lookup by ID.
+
+        Changes to custom labels on GitHub are visible only on a new runner
+        object. Even :meth:`refresh` leaves this snapshot unchanged.
 
         :return: A list of label names.
         :rtype: list[str]
         """
-        return [x["name"] for x in self._runner_data["labels"]]
+        return [x["name"] for x in self._registration["labels"]]
 
     @property
     def name(self) -> str:
@@ -177,7 +191,7 @@ class GitHubActionsRunner:
         :return: Runner name.
         :rtype: str
         """
-        return self._runner_data["name"]
+        return self._registration["name"]
 
     @property
     def os(self) -> str:
@@ -187,17 +201,51 @@ class GitHubActionsRunner:
         :return: OS name (e.g., "linux", "windows").
         :rtype: str
         """
-        return self._runner_data["os"]
+        return self._registration["os"]
 
     @property
     def status(self) -> str:
         """
-        Return the runner's status.
+        Return the runner's status, cached with :attr:`busy` for up to 10 seconds.
 
         :return: Status string (e.g., "online", "offline").
         :rtype: str
+        :raises IHGitHubRunnerNotFound: If GitHub returns 404 when fetching the runner.
         """
         return self._runner_data["status"]
+
+    def refresh(self) -> None:
+        """
+        Fetch the runner by ID immediately. A successful response starts a
+        new 10-second cache for :attr:`status` and :attr:`busy`. A failed
+        request leaves the previous expiry unchanged. The first lookup
+        establishes the registration snapshot if needed.
+
+        For example, after an ambiguous 422 response to DELETE, call this
+        before checking whether the runner picked up a job.
+
+        :raises IHGitHubRunnerNotFound: If GitHub returns 404 for this runner.
+        :raises requests.HTTPError: For other HTTP errors after retries.
+        """
+        response = _request(
+            "GET",
+            f"{_GITHUB_API_URL}/orgs/{self._github.org}/actions/runners/{self._runner_id}",
+            headers=self._github_headers,
+            timeout=5,
+        )
+        try:
+            response.raise_for_status()
+        except HTTPError as err:
+            if response.status_code == 404:
+                raise IHGitHubRunnerNotFound(str(err), response=response) from err
+            LOG.error("Failed to fetch runner: %s", err)
+            raise
+
+        self._live_data = response.json()
+        # cached_property_with_ttl starts its clock before the GET. Retries can take longer than the TTL.
+        self._fetched_at = monotonic()
+        if self._initial_data is None:
+            self._initial_data = self._live_data
 
     @property
     def _github_headers(self) -> dict:
@@ -207,29 +255,19 @@ class GitHubActionsRunner:
             "X-GitHub-Api-Version": "2022-11-28",
         }
 
-    @cached_property_with_ttl(ttl=10)
+    @property
+    def _registration(self) -> dict:
+        """Return the initial snapshot without consulting an expired live cache."""
+        if self._initial_data is None:
+            self.refresh()
+        return self._initial_data
+
+    @property
     def _runner_data(self) -> dict:
-        """
-        Retrieve runner metadata from the GitHub API.
-
-        :return: JSON response with runner details.
-        :rtype: dict
-        """
-        if self.__runner_data is None:
-            try:
-                response = _request(
-                    "GET",
-                    f"{_GITHUB_API_URL}/orgs/{self._github.org}/actions/runners/{self._runner_id}",
-                    headers=self._github_headers,
-                    timeout=5,
-                )
-                response.raise_for_status()
-                self.__runner_data = response.json()
-            except HTTPError as err:
-                LOG.error("Failed to fetch runner: %s", err)
-                raise
-
-        return self.__runner_data
+        """Return the shared response for status and busy."""
+        if self._live_data is None or monotonic() - self._fetched_at >= 10:
+            self.refresh()
+        return self._live_data
 
 
 class GitHubActions:
@@ -303,7 +341,9 @@ class GitHubActions:
 
         Yields runners one at a time, fetching subsequent API pages only as
         the iterator advances. Keeps memory usage bounded to one page when
-        running in memory-constrained environments (e.g. Lambda).
+        running in memory-constrained environments (e.g. Lambda). Listing
+        costs one request per page. Each page supplies registration metadata
+        and starts the 10-second live state cache for all its runners.
 
         Each access to this property returns a **new independent generator**.
         Iterating it consumes the generator; a second ``for r in gha.runners``
@@ -318,7 +358,7 @@ class GitHubActions:
         :return: An iterator of GitHubActionsRunner objects.
         :rtype: Iterator[GitHubActionsRunner]
         """
-        yield from (GitHubActionsRunner(r["id"], self._github, runner_data=r) for r in self._get_github_runners())
+        return self._get_github_runners()
 
     def deregister_runner(self, runner: GitHubActionsRunner):
         """
@@ -398,17 +438,17 @@ class GitHubActions:
             "X-GitHub-Api-Version": "2022-11-28",
         }
 
-    def _get_github_runners(self) -> Iterator[dict]:
+    def _get_github_runners(self) -> Iterator[GitHubActionsRunner]:
         """
-        Yield raw runner metadata from the GitHub API one page at a time.
+        Yield runners from the GitHub API one page at a time.
 
-        Only one page of runner dicts is held in memory at a time. This keeps
+        Only one page of runners is held in memory at a time. This keeps
         ``runners`` and ``find_runners_by_label`` O(page_size) rather than
         O(total_runners), which matters in constrained environments such as
         128 MB Lambda functions.
 
-        :return: An iterator of runner metadata dictionaries.
-        :rtype: Iterator[dict]
+        :return: An iterator of GitHubActionsRunner objects.
+        :rtype: Iterator[GitHubActionsRunner]
         :raises ValueError: If a paginated response is missing the ``runners`` key.
         """
         url = f"{_GITHUB_API_URL}/orgs/{self._github.org}/actions/runners"
@@ -423,7 +463,8 @@ class GitHubActions:
                     f"Unexpected GitHub API response from {url} — 'runners' key missing. "
                     f"Keys present: {list(data.keys())}"
                 )
-            yield from runners_page
+            # Start every TTL before yielding. The caller may pause between runners on the same page.
+            yield from [GitHubActionsRunner(r["id"], self._github, runner_data=r) for r in runners_page]
             url = response.links.get("next", {}).get("url")
 
     def _ensure_present_secret(self, registration_token_secret):
