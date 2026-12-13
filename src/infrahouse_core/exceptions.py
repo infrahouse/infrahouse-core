@@ -17,6 +17,15 @@ class IHGitHubException(IHCoreException):
     """Base class for GitHub-specific InfraHouse exceptions."""
 
 
+class IHGitHubRunnerBusy(IHGitHubException, HTTPError):
+    """
+    GitHub refused a DELETE with 422 and a fresh lookup reported the runner busy.
+
+    This is also a :class:`requests.HTTPError` with the DELETE response,
+    chained to the original error. Callers can retry under their own deadline.
+    """
+
+
 class IHGitHubRunnerNotFound(IHGitHubException, HTTPError):
     """
     GitHub returned 404 for a runner ID.
