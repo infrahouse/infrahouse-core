@@ -5,8 +5,10 @@ import pytest
 from infrahouse_core.github import GitHubActions, GitHubActionsRunner
 
 
-def create_runner(runner_id, name, labels, os="linux", status="online", busy=False):
-    runner = GitHubActionsRunner(runner_id, mock.MagicMock())
+def create_runner(
+    runner_id: int, name: str, labels: list[dict], os: str = "linux", status: str = "online", busy: bool = False
+) -> GitHubActionsRunner:
+    """Build a runner from a list entry so filtering needs no API calls."""
     runner_data = {
         "id": runner_id,
         "name": name,
@@ -15,8 +17,7 @@ def create_runner(runner_id, name, labels, os="linux", status="online", busy=Fal
         "busy": busy,
         "labels": labels,
     }
-    setattr(runner, "_runner_data", runner_data)
-    return runner
+    return GitHubActionsRunner(runner_id, mock.MagicMock(), runner_data=runner_data)
 
 
 @pytest.fixture

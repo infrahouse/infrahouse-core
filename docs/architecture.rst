@@ -171,7 +171,6 @@ Properties that use TTL caching include:
 
 - ``EC2Instance._describe_instance`` (instance metadata)
 - ``ASGInstance._describe_auto_scaling_instance`` (lifecycle state)
-- ``GitHubActionsRunner._runner_data`` (runner status)
 
 This means rapid successive reads (e.g. checking ``instance.state`` twice in a
 tight loop) hit the cache, but reads separated by more than 10 seconds always
@@ -182,6 +181,11 @@ and the next read calls the API again.  For example, ``EC2Instance`` raises
 ``IHEC2InstanceNotFound`` for an instance EC2 doesn't list (yet, or any more),
 and the next read asks EC2 again rather than repeating that answer for 10 seconds.
 ``ASGInstance.lifecycle_state`` does the same with ``IHASGInstanceNotFound``.
+
+``GitHubActionsRunner.status`` and ``busy`` share a 10-second cache. The runner
+starts its timer when the list page or GET by ID succeeds, so time spent
+retrying the request does not shorten the cache lifetime. ``refresh()`` updates
+both fields immediately and keeps the original registration snapshot.
 
 
 Client Lifecycle
