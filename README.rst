@@ -73,7 +73,8 @@ GitHub Integration
 ~~~~~~~~~~~~~~~~~~
 
 * **GitHubActions** - Manage self-hosted GitHub Actions runners
-* **GitHubActionsRunner** - Query runner status, labels, and metadata
+* **GitHubActionsRunner** - Read registration metadata and poll status and busy state with a shared 10-second cache.
+  Call ``refresh()`` for an immediate update.
 * **GitHubAppTokenSource** - GitHub App installation tokens with only the permissions you ask for, with the App JWT
   signed in KMS (**KMSSigner**) or with a PEM key in AWS Secrets Manager (**PEMSecretSigner**)
 * ``get_tmp_token()`` - Token generation from GitHub App credentials stored in AWS Secrets Manager

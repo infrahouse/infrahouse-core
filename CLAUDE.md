@@ -133,8 +133,13 @@ The library is organized into two main areas under `src/infrahouse_core/`:
 - `config.py` - AWS config file parsing
 
 ### General Utilities
-- `github.py` - GitHub Actions self-hosted runner management via GitHub API, integrates with AWS Secrets Manager for
-  token storage. GitHub App installation tokens come from a `GitHubTokenSource`: `GitHubAppTokenSource` signs the
+- `github.py` - `GitHubActionsRunner` keeps the name, OS, labels and derived instance ID from the list entry or
+  first successful GET by ID. Each list page seeds its runners before yielding any of them. An ID alone needs no
+  GET until the first data-dependent read. `status` and `busy` share a 10-second cache timed with `monotonic()`
+  from the response, so retries don't consume the TTL. `refresh()` bypasses the cache and restarts it on success.
+  A GET by runner ID that returns 404 raises `IHGitHubRunnerNotFound` without an ERROR log. It is both an
+  `IHGitHubException` (under `IHCoreException`) and a `requests.HTTPError` with the original response and cause.
+  GitHub App installation tokens come from a `GitHubTokenSource`: `GitHubAppTokenSource` signs the
   App JWT with a `JWTSigner`, either `KMSSigner` (`kms:Sign`, the key stays in KMS) or `PEMSecretSigner` (PEM in
   Secrets Manager). `get_tmp_token()` is the PEM-signed source behind the original signature.
   `installation_token(repositories=[...])` asks for a token for those repositories only (names without the owner),
@@ -143,7 +148,7 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   `TypeError`. GitHub's answer is checked, repositories by `full_name` (`<org>/<name>`) ignoring case, as GitHub does:
   a token for other repositories, or with other permissions than requested (`metadata: read` aside; with
   `permissions=None` only the repositories), is revoked as itself, where only GitHub's 204 counts, and
-  `IHGitHubTokenScopeError` raised (`infrahouse_core.exceptions`, under `IHCoreException`), its message saying whether
+  `IHGitHubTokenScopeError` raised (`infrahouse_core.exceptions`, under `IHGitHubException`), its message saying whether
   the revoke worked. An answer without a usable token raises `RuntimeError`: none, or one that isn't all visible
   ASCII (`[!-~]+`), which can't be sent in a header and so is neither checked nor revoked (requests would refuse it
   with an error that quotes it). No message, repr or log holds the token. A `GitHubTokenSource` that can't limit a
