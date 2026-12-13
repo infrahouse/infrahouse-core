@@ -5,9 +5,11 @@ These tests run the real requests and urllib3 retry code against a local HTTP se
 is a connection that GitHub closed without a response, which a mock of the session can't reproduce.
 """
 
+import gc
 import json
 import threading
 import time
+import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
 from unittest import mock
@@ -17,10 +19,12 @@ from requests import ConnectionError as RequestsConnectionError
 from requests import HTTPError, ReadTimeout
 
 from infrahouse_core import github
+from infrahouse_core.exceptions import IHGitHubRunnerNotFound
 from infrahouse_core.github import GitHubActions, GitHubActionsRunner, GitHubAuth
 
 ORG = "test-org"
 RUNNERS_PATH = f"/orgs/{ORG}/actions/runners"
+GET_RUNNERS = ("GET", f"{RUNNERS_PATH}?per_page=100")
 
 Action = Callable[[BaseHTTPRequestHandler], None]
 
@@ -179,14 +183,14 @@ def test_runners_retried_after_dropped_connection(fake_github, gha):
     runners = list(gha.runners)
 
     assert [r.runner_id for r in runners] == [1]
-    assert fake_github.requests == [("GET", RUNNERS_PATH)] * 2
+    assert fake_github.requests == [GET_RUNNERS] * 2
 
 
 def test_runners_retried_after_503(fake_github, gha):
     fake_github.script(respond(503), respond(200, {"runners": [_runner(1)]}))
 
     assert [r.runner_id for r in gha.runners] == [1]
-    assert fake_github.requests == [("GET", RUNNERS_PATH)] * 2
+    assert fake_github.requests == [GET_RUNNERS] * 2
 
 
 def test_429_without_retry_after_is_retried(fake_github, gha):
@@ -194,7 +198,7 @@ def test_429_without_retry_after_is_retried(fake_github, gha):
     fake_github.script(respond(429, {"message": "rate limited"}), respond(200, {"runners": [_runner(1)]}))
 
     assert [r.runner_id for r in gha.runners] == [1]
-    assert fake_github.requests == [("GET", RUNNERS_PATH)] * 2
+    assert fake_github.requests == [GET_RUNNERS] * 2
 
 
 def test_429_retry_after_header_is_honoured(fake_github, gha):
@@ -208,7 +212,7 @@ def test_429_retry_after_header_is_honoured(fake_github, gha):
         assert [r.runner_id for r in gha.runners] == [1]
 
     sleep.assert_called_once_with(3)
-    assert fake_github.requests == [("GET", RUNNERS_PATH)] * 2
+    assert fake_github.requests == [GET_RUNNERS] * 2
 
 
 def test_gives_up_on_persistent_503(fake_github, gha):
@@ -256,7 +260,7 @@ def test_client_errors_not_retried(fake_github, gha, status):
         list(gha.runners)
 
     assert err.value.response.status_code == status
-    assert fake_github.requests == [("GET", RUNNERS_PATH)]
+    assert fake_github.requests == [GET_RUNNERS]
 
 
 def test_pagination_retries_failed_page(fake_github, gha):
@@ -275,36 +279,155 @@ def test_pagination_retries_failed_page(fake_github, gha):
 
     assert [r.runner_id for r in gha.runners] == [1, 2, 3, 4, 5]
     assert fake_github.requests == [
-        ("GET", RUNNERS_PATH),
+        GET_RUNNERS,
         ("GET", f"{RUNNERS_PATH}?page=2"),
         ("GET", f"{RUNNERS_PATH}?page=2"),
         ("GET", f"{RUNNERS_PATH}?page=3"),
     ]
 
 
-@pytest.mark.parametrize("failure", TRANSIENT_FAILURES)
-def test_deregister_runner_retried(fake_github, gha, failure):
-    fake_github.script(failure, respond(204))
-    runner = GitHubActionsRunner(7, gha._github, runner_data=_runner(7))
+@pytest.mark.parametrize("failure", [None, *TRANSIENT_FAILURES])
+def test_deregister_runner_success(fake_github: FakeGitHub, gha: GitHubActions, failure: Optional[Action]) -> None:
+    """A 204 completes the DELETE, either directly or after a transient failure."""
+    if failure:
+        fake_github.script(failure)
+    fake_github.script(respond(204))
 
-    gha.deregister_runner(runner)
+    assert gha.deregister_runner(GitHubActionsRunner(7, gha._github)) is None
 
-    assert fake_github.requests == [("DELETE", f"{RUNNERS_PATH}/7")] * 2
+    assert fake_github.requests == [("DELETE", f"{RUNNERS_PATH}/7")] * (2 if failure else 1)
 
 
-def test_deregister_runner_404_after_lost_response(fake_github, gha):
-    """
-    GitHub deleted the runner but the response was lost. The retry gets 404, and deregister_runner() raises
-    HTTPError, as its docstring says. This pins the contract the PR keeps (decision 3).
-    """
-    fake_github.script(drop(), respond(404, {"message": "Not Found"}))
-    runner = GitHubActionsRunner(7, gha._github, runner_data=_runner(7))
+@pytest.mark.parametrize("failure", [None, respond(502), drop()], ids=["direct", "502", "lost-response"])
+def test_deregister_runner_not_found(fake_github: FakeGitHub, gha: GitHubActions, failure: Optional[Action]) -> None:
+    """A DELETE can lose its response after removing the runner. The final 404 retains its HTTP error."""
+    if failure:
+        fake_github.script(failure)
+    fake_github.script(respond(404, {"message": "Not Found"}))
 
     with pytest.raises(HTTPError) as err:
-        gha.deregister_runner(runner)
+        gha.deregister_runner(GitHubActionsRunner(7, gha._github))
 
+    assert isinstance(err.value, IHGitHubRunnerNotFound)
+    assert isinstance(err.value.__cause__, HTTPError)
+    assert err.value.response is err.value.__cause__.response
     assert err.value.response.status_code == 404
-    assert fake_github.requests == [("DELETE", f"{RUNNERS_PATH}/7")] * 2
+    assert fake_github.requests == [("DELETE", f"{RUNNERS_PATH}/7")] * (2 if failure else 1)
+
+
+@pytest.mark.parametrize("status", [403, 422])
+def test_deregister_runner_refused(fake_github: FakeGitHub, gha: GitHubActions, status: int) -> None:
+    """GitHub's refusal reaches the caller without a retry."""
+    fake_github.script(respond(status))
+
+    with pytest.raises(HTTPError) as err:
+        gha.deregister_runner(GitHubActionsRunner(7, gha._github))
+
+    assert type(err.value) is HTTPError
+    assert err.value.response.status_code == status
+    assert fake_github.requests == [("DELETE", f"{RUNNERS_PATH}/7")]
+
+
+def test_deregister_runner_connection_failure(fake_github: FakeGitHub, gha: GitHubActions) -> None:
+    """A lost response on every attempt leaves the outcome unknown."""
+    fake_github.default_action = drop()
+
+    with pytest.raises(RequestsConnectionError):
+        gha.deregister_runner(GitHubActionsRunner(7, gha._github))
+
+    assert fake_github.requests == [("DELETE", f"{RUNNERS_PATH}/7")] * (github._RETRY_TOTAL + 1)
+
+
+def test_deregister_runners_lists_before_deleting(fake_github: FakeGitHub, gha: GitHubActions) -> None:
+    """Follow the supplied next link before deleting any matches, then continue past a missing runner."""
+    page_two = f"{RUNNERS_PATH}?page=2"
+    fake_github.script(
+        respond(
+            200,
+            {"runners": [_runner(7), dict(_runner(8), labels=[])]},
+            headers={"Link": f'<{fake_github.base_url}{page_two}>; rel="next"'},
+        ),
+        respond(200, {"runners": [_runner(3), dict(_runner(4), labels=[]), _runner(5)]}),
+        respond(204),
+        respond(404),
+        respond(204),
+    )
+
+    assert gha.deregister_runners(gha.find_runners_by_label("self-hosted")) is None
+
+    assert fake_github.requests == [
+        GET_RUNNERS,
+        ("GET", page_two),
+        ("DELETE", f"{RUNNERS_PATH}/7"),
+        ("DELETE", f"{RUNNERS_PATH}/3"),
+        ("DELETE", f"{RUNNERS_PATH}/5"),
+    ]
+
+
+def test_deregister_runners_listing_failed(fake_github: FakeGitHub, gha: GitHubActions) -> None:
+    """A 404 while listing page two aborts the sweep, even with matches on page one."""
+    page_two = f"{RUNNERS_PATH}?page=2"
+    fake_github.script(
+        respond(200, {"runners": [_runner(7)]}, headers={"Link": f'<{fake_github.base_url}{page_two}>; rel="next"'}),
+        respond(404),
+    )
+
+    with pytest.raises(HTTPError) as err:
+        gha.deregister_runners(gha.find_runners_by_label("self-hosted"))
+
+    assert type(err.value) is HTTPError
+    assert err.value.response.status_code == 404
+    assert fake_github.requests == [GET_RUNNERS, ("GET", page_two)]
+
+
+def test_deregister_runners_filter_failed(fake_github: FakeGitHub, gha: GitHubActions) -> None:
+    """Only a DELETE can ignore a missing runner. A failed filter must leave earlier matches alone."""
+    runners = [GitHubActionsRunner(7, gha._github, _runner(7)), GitHubActionsRunner(8, gha._github)]
+    fake_github.script(respond(404))
+
+    with pytest.raises(IHGitHubRunnerNotFound):
+        gha.deregister_runners(runner for runner in runners if not runner.busy)
+
+    assert fake_github.requests == [("GET", f"{RUNNERS_PATH}/8")]
+
+
+@pytest.mark.parametrize("status", [403, 422])
+def test_deregister_runners_stops_on_refusal(fake_github: FakeGitHub, gha: GitHubActions, status: int) -> None:
+    """The first DELETE stands and the third is never attempted when the second fails."""
+    fake_github.script(respond(204), respond(status))
+
+    with pytest.raises(HTTPError) as err:
+        gha.deregister_runners(GitHubActionsRunner(i, gha._github) for i in (7, 3, 5))
+
+    assert type(err.value) is HTTPError
+    assert err.value.response.status_code == status
+    assert fake_github.requests == [("DELETE", f"{RUNNERS_PATH}/7"), ("DELETE", f"{RUNNERS_PATH}/3")]
+
+
+def test_deregister_runners_empty(fake_github: FakeGitHub, gha: GitHubActions) -> None:
+    """An empty selection sends no requests."""
+    assert gha.deregister_runners(iter(())) is None
+    assert fake_github.requests == []
+
+
+def test_deregister_runners_keeps_only_ids(fake_github: FakeGitHub, gha: GitHubActions) -> None:
+    """A filtered generator can release earlier matches while the sweep is still collecting IDs."""
+
+    def runners() -> Iterator[GitHubActionsRunner]:
+        """Check that the first runner can be collected once the next match has been consumed."""
+        first = GitHubActionsRunner(7, gha._github)
+        reference = weakref.ref(first)
+        yield first
+        del first
+        yield GitHubActionsRunner(8, gha._github)
+        yield GitHubActionsRunner(3, gha._github)
+        gc.collect()
+        assert reference() is None
+
+    fake_github.script(respond(204), respond(204))
+    gha.deregister_runners(runner for runner in runners() if runner.runner_id % 2)
+
+    assert fake_github.requests == [("DELETE", f"{RUNNERS_PATH}/7"), ("DELETE", f"{RUNNERS_PATH}/3")]
 
 
 @pytest.mark.parametrize("failure", TRANSIENT_FAILURES)

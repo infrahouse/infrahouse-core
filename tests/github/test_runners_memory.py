@@ -14,7 +14,7 @@ from requests import HTTPError
 from infrahouse_core.github import GitHubActions, GitHubAuth
 
 ORG = "test-org"
-BASE_URL = f"https://api.github.com/orgs/{ORG}/actions/runners"
+BASE_URL = f"https://api.github.com/orgs/{ORG}/actions/runners?per_page=100"
 
 
 def _runner(runner_id, label_names):
