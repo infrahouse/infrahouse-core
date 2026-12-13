@@ -72,7 +72,8 @@ AWS Classes
 GitHub Integration
 ~~~~~~~~~~~~~~~~~~
 
-* **GitHubActions** - Manage self-hosted GitHub Actions runners
+* **GitHubActions** - Manage self-hosted GitHub Actions runners. If deregistration raises
+  ``IHGitHubRunnerBusy``, callers can retry under their own deadline.
 * **GitHubActionsRunner** - Read registration metadata and poll status and busy state with a shared 10-second cache.
   Call ``refresh()`` for an immediate update.
 * **GitHubAppTokenSource** - GitHub App installation tokens with only the permissions you ask for, with the App JWT
