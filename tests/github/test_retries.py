@@ -18,8 +18,7 @@ import pytest
 from requests import ConnectionError as RequestsConnectionError
 from requests import HTTPError, ReadTimeout
 
-from infrahouse_core import github
-from infrahouse_core.exceptions import IHGitHubRunnerNotFound
+from infrahouse_core import exceptions, github
 from infrahouse_core.github import GitHubActions, GitHubActionsRunner, GitHubAuth
 
 ORG = "test-org"
@@ -308,24 +307,87 @@ def test_deregister_runner_not_found(fake_github: FakeGitHub, gha: GitHubActions
     with pytest.raises(HTTPError) as err:
         gha.deregister_runner(GitHubActionsRunner(7, gha._github))
 
-    assert isinstance(err.value, IHGitHubRunnerNotFound)
+    assert isinstance(err.value, exceptions.IHGitHubRunnerNotFound)
     assert isinstance(err.value.__cause__, HTTPError)
     assert err.value.response is err.value.__cause__.response
     assert err.value.response.status_code == 404
     assert fake_github.requests == [("DELETE", f"{RUNNERS_PATH}/7")] * (2 if failure else 1)
 
 
-@pytest.mark.parametrize("status", [403, 422])
-def test_deregister_runner_refused(fake_github: FakeGitHub, gha: GitHubActions, status: int) -> None:
-    """GitHub's refusal reaches the caller without a retry."""
-    fake_github.script(respond(status))
+def test_deregister_runner_refused(fake_github: FakeGitHub, gha: GitHubActions) -> None:
+    """A 403 reaches the caller without a retry or a runner lookup."""
+    fake_github.script(respond(403))
 
     with pytest.raises(HTTPError) as err:
         gha.deregister_runner(GitHubActionsRunner(7, gha._github))
 
     assert type(err.value) is HTTPError
-    assert err.value.response.status_code == status
+    assert err.value.response.status_code == 403
     assert fake_github.requests == [("DELETE", f"{RUNNERS_PATH}/7")]
+
+
+def test_deregister_runner_busy(fake_github: FakeGitHub, gha: GitHubActions) -> None:
+    """A fresh busy flag wins even when the cached runner was idle and GitHub now reports it offline."""
+    runner = GitHubActionsRunner(7, gha._github, _runner(7))
+    assert runner.busy is False
+    fake_github.script(respond(422), respond(200, dict(_runner(7), status="offline", busy=True)))
+
+    with pytest.raises(HTTPError) as err:
+        gha.deregister_runner(runner)
+
+    assert fake_github.requests == [("DELETE", f"{RUNNERS_PATH}/7"), ("GET", f"{RUNNERS_PATH}/7")]
+    assert isinstance(err.value, exceptions.IHGitHubRunnerBusy)
+    assert isinstance(err.value, exceptions.IHGitHubException)
+    assert type(err.value.__cause__) is HTTPError
+    assert err.value.response is err.value.__cause__.response
+    assert err.value.response.status_code == 422
+    assert err.value.response.request.method == "DELETE"
+
+
+def test_deregister_runner_gone_after_refusal(fake_github: FakeGitHub, gha: GitHubActions) -> None:
+    """The lookup uses the deleting manager's organization and credentials and preserves the GET's 404."""
+    runner = GitHubActionsRunner(7, GitHubAuth("unused", "other-org"))
+    fake_github.script(respond(422), respond(404))
+
+    with pytest.raises(exceptions.IHGitHubRunnerNotFound) as err:
+        gha.deregister_runner(runner)
+
+    assert fake_github.requests == [("DELETE", f"{RUNNERS_PATH}/7"), ("GET", f"{RUNNERS_PATH}/7")]
+    assert type(err.value.__cause__) is HTTPError
+    assert err.value.response is err.value.__cause__.response
+    assert err.value.response.status_code == 404
+    assert err.value.response.request.method == "GET"
+    assert err.value.response.request.headers["Authorization"] == f"Bearer {gha._github.token}"
+
+
+def test_deregister_runner_idle_after_refusal(fake_github: FakeGitHub, gha: GitHubActions) -> None:
+    """An idle runner leaves the original 422 intact even if the message mentions busy."""
+    body = {"message": "Runner is busy"}
+    fake_github.script(respond(422, body), respond(200, _runner(7)))
+
+    with pytest.raises(HTTPError) as err:
+        gha.deregister_runner(GitHubActionsRunner(7, gha._github))
+
+    assert fake_github.requests == [("DELETE", f"{RUNNERS_PATH}/7"), ("GET", f"{RUNNERS_PATH}/7")]
+    assert type(err.value) is HTTPError
+    assert err.value.response.status_code == 422
+    assert err.value.response.request.method == "DELETE"
+    assert err.value.response.json() == body
+
+
+def test_deregister_runner_lookup_failed(fake_github: FakeGitHub, gha: GitHubActions) -> None:
+    """Only the GET retries after a 422. Its last error reaches the caller."""
+    fake_github.script(respond(422))
+    fake_github.default_action = respond(500)
+
+    with pytest.raises(HTTPError) as err:
+        gha.deregister_runner(GitHubActionsRunner(7, gha._github))
+
+    assert err.value.response.status_code == 500
+    assert err.value.response.request.method == "GET"
+    assert fake_github.requests == [("DELETE", f"{RUNNERS_PATH}/7")] + [("GET", f"{RUNNERS_PATH}/7")] * (
+        github._RETRY_TOTAL + 1
+    )
 
 
 def test_deregister_runner_connection_failure(fake_github: FakeGitHub, gha: GitHubActions) -> None:
@@ -381,11 +443,11 @@ def test_deregister_runners_listing_failed(fake_github: FakeGitHub, gha: GitHubA
 
 
 def test_deregister_runners_filter_failed(fake_github: FakeGitHub, gha: GitHubActions) -> None:
-    """Only a DELETE can ignore a missing runner. A failed filter must leave earlier matches alone."""
+    """A missing runner during filtering must leave earlier matches alone."""
     runners = [GitHubActionsRunner(7, gha._github, _runner(7)), GitHubActionsRunner(8, gha._github)]
     fake_github.script(respond(404))
 
-    with pytest.raises(IHGitHubRunnerNotFound):
+    with pytest.raises(exceptions.IHGitHubRunnerNotFound):
         gha.deregister_runners(runner for runner in runners if not runner.busy)
 
     assert fake_github.requests == [("GET", f"{RUNNERS_PATH}/8")]
@@ -395,13 +457,40 @@ def test_deregister_runners_filter_failed(fake_github: FakeGitHub, gha: GitHubAc
 def test_deregister_runners_stops_on_refusal(fake_github: FakeGitHub, gha: GitHubActions, status: int) -> None:
     """The first DELETE stands and the third is never attempted when the second fails."""
     fake_github.script(respond(204), respond(status))
+    expected = [("DELETE", f"{RUNNERS_PATH}/7"), ("DELETE", f"{RUNNERS_PATH}/3")]
+    if status == 422:
+        fake_github.script(respond(200, _runner(3)))
+        expected.append(("GET", f"{RUNNERS_PATH}/3"))
 
     with pytest.raises(HTTPError) as err:
         gha.deregister_runners(GitHubActionsRunner(i, gha._github) for i in (7, 3, 5))
 
     assert type(err.value) is HTTPError
     assert err.value.response.status_code == status
-    assert fake_github.requests == [("DELETE", f"{RUNNERS_PATH}/7"), ("DELETE", f"{RUNNERS_PATH}/3")]
+    assert fake_github.requests == expected
+
+
+def test_deregister_runners_stops_on_busy(fake_github: FakeGitHub, gha: GitHubActions) -> None:
+    """A busy first runner stops the sweep before the second DELETE."""
+    fake_github.script(respond(422), respond(200, dict(_runner(7), busy=True)))
+
+    with pytest.raises(exceptions.IHGitHubRunnerBusy):
+        gha.deregister_runners(GitHubActionsRunner(i, gha._github) for i in (7, 3))
+
+    assert fake_github.requests == [("DELETE", f"{RUNNERS_PATH}/7"), ("GET", f"{RUNNERS_PATH}/7")]
+
+
+def test_deregister_runners_continues_after_lookup_404(fake_github: FakeGitHub, gha: GitHubActions) -> None:
+    """A runner that disappears after a 422 counts as removed."""
+    fake_github.script(respond(422), respond(404), respond(204))
+
+    gha.deregister_runners(GitHubActionsRunner(i, gha._github) for i in (7, 3))
+
+    assert fake_github.requests == [
+        ("DELETE", f"{RUNNERS_PATH}/7"),
+        ("GET", f"{RUNNERS_PATH}/7"),
+        ("DELETE", f"{RUNNERS_PATH}/3"),
+    ]
 
 
 def test_deregister_runners_empty(fake_github: FakeGitHub, gha: GitHubActions) -> None:
