@@ -128,36 +128,42 @@ for CloudTrail auditing.  You can override this with the ``session_name`` parame
 GitHub Runner Iteration
 =======================
 
-``GitHubActions.runners`` and ``GitHubActions.find_runners_by_label()`` return
-**iterators**, not lists. They stream pages from the GitHub API lazily and yield
-one ``GitHubActionsRunner`` at a time, so memory usage stays bounded to a
-single page (~100 runners) regardless of organization size.
+``GitHubActions.runners`` and ``find_runners_by_label()`` yield runners one
+page at a time. They request 100 runners on the first page and follow
+GitHub's next links as the iterator advances. ``find_runner_by_label()``
+stops at the first match without fetching later pages. If you need to
+iterate over the same results twice, ``list(gha.runners)`` keeps all
+runner objects in memory.
 
-This matters in memory-constrained environments — for example, a 128 MB AWS
-Lambda function running against a large organization would previously OOM
-because ``runners`` materialized the entire list before returning. With the
-iterator contract, ``find_runner_by_label()`` also short-circuits: once a match
-is found on the current page, subsequent pages are never fetched.
+Deregistering runners
+---------------------
 
-Callers that need a materialized collection should wrap the result with
-``list()``::
+For one runner, ``gha.deregister_runner(runner)`` removes its registration.
+A DELETE that returns 404 raises ``IHGitHubRunnerNotFound``, including when
+GitHub removed the runner but the response was lost and a retry got 404.
+The exception is a ``requests.HTTPError`` with the original response and
+the underlying HTTP error as its cause.
 
-    all_runners = list(gha.runners)
-    alphas = list(gha.find_runners_by_label("alpha"))
+Deleting inside a loop over a listing can skip runners. GitHub numbers its
+pages, so a deletion on page one can move a runner from page two onto the
+page just read. To remove several runners, pass a filtered generator to
+``deregister_runners()`` instead.
 
-Typical lazy usage::
+.. code-block:: python
 
-    for runner in gha.runners:
-        if runner.busy:
-            continue
-        gha.deregister_runner(runner)
+    retired = gha.find_runners_by_label("retired")
+    gha.deregister_runners(runner for runner in retired if runner.status == "offline")
 
-Deregistering while iterating is safe: ``deregister_runner`` issues an
-independent ``DELETE /orgs/{org}/actions/runners/{id}`` request and does not
-mutate the paginated list response that the iterator is currently reading
-from. Contrast this with iterating a local list and mutating it in place,
-which Python forbids — the GitHub pagination cursor lives server-side and
-is advanced only when the iterator asks for the next page.
+The sweep consumes the generator once and collects only the selected IDs.
+It needs one page of runner metadata plus one ID per match. If listing or
+filtering fails, the error propagates before any DELETE. Finishing the scan
+first prevents this sweep's own deletes from shifting pages. Concurrent
+changes by other processes can still cause the scan to miss runners.
+
+The sweep deletes in input order and continues past a DELETE that raises
+``IHGitHubRunnerNotFound``. Any other failure stops the sweep immediately.
+Earlier deletions stand. The caller decides how to handle busy runners
+and whether to retry a 422 response.
 
 
 Caching Behaviour

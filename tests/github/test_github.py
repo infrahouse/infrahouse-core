@@ -16,7 +16,14 @@ from infrahouse_core.exceptions import (
 )
 from infrahouse_core.github import GitHubActions, GitHubActionsRunner, GitHubAuth
 
-from .test_retries import ORG, RUNNERS_PATH, FakeGitHub, fake_github, respond
+from .test_retries import (
+    GET_RUNNERS,
+    ORG,
+    RUNNERS_PATH,
+    FakeGitHub,
+    fake_github,
+    respond,
+)
 
 GET_RUNNER = ("GET", f"{RUNNERS_PATH}/252")
 
@@ -72,24 +79,24 @@ def test_list_entry_seeds_shared_cache(
     assert runner.name == "test-runner"
     assert runner.status == "offline"
     assert runner.busy is False
-    assert fake_github.requests == [("GET", RUNNERS_PATH)]
+    assert fake_github.requests == [GET_RUNNERS]
 
     clock.return_value = 11
     assert runner.labels == ["self-hosted", "linux", "instance_id:i-04d5f0304e328f983"]
     assert runner.name == "test-runner"
-    assert fake_github.requests == [("GET", RUNNERS_PATH)]
+    assert fake_github.requests == [GET_RUNNERS]
     assert runner.busy is True
     assert runner.status == "online"
     assert runner.runner_id == 252
     assert runner.name == "test-runner"
     assert runner.os == "linux"
     assert runner.instance_id == "i-04d5f0304e328f983"
-    assert fake_github.requests == [("GET", RUNNERS_PATH), GET_RUNNER]
+    assert fake_github.requests == [GET_RUNNERS, GET_RUNNER]
 
     clock.return_value = 22
     assert runner.status == "offline"
     assert runner.busy is False
-    assert fake_github.requests == [("GET", RUNNERS_PATH), GET_RUNNER, GET_RUNNER]
+    assert fake_github.requests == [GET_RUNNERS, GET_RUNNER, GET_RUNNER]
 
 
 @pytest.mark.parametrize("first", ["name", "status"])
