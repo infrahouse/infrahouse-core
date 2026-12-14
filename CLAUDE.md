@@ -139,9 +139,12 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   from the response, so retries don't consume the TTL. `refresh()` bypasses the cache and restarts it on success.
   A GET or DELETE by runner ID that returns 404 raises `IHGitHubRunnerNotFound` without an ERROR log. It is both an
   `IHGitHubException` (under `IHCoreException`) and a `requests.HTTPError` with the original response and cause.
-  `deregister_runners()` collects only runner IDs before deleting in order, so its own deletes cannot shift the
-  remaining pages. Only the bulk method ignores `IHGitHubRunnerNotFound` from a DELETE. Listing and filtering
-  errors propagate before any deletion.
+  Both deregistration methods try DELETE first. Only a 422 triggers a fresh GET by ID. A busy runner, even offline,
+  raises `IHGitHubRunnerBusy`, an `IHGitHubException` and `requests.HTTPError` with the DELETE response and cause.
+  Callers can catch it to retry under their own deadline. An idle runner leaves the 422 unchanged. Lookup errors
+  propagate. `deregister_runners()` collects only runner IDs before deleting in order, so its own deletes cannot
+  shift the remaining pages. It skips a 404 from the DELETE or follow-up GET and stops on any other failure.
+  Listing and filtering errors propagate before any deletion.
   GitHub App installation tokens come from a `GitHubTokenSource`: `GitHubAppTokenSource` signs the
   App JWT with a `JWTSigner`, either `KMSSigner` (`kms:Sign`, the key stays in KMS) or `PEMSecretSigner` (PEM in
   Secrets Manager). `get_tmp_token()` is the PEM-signed source behind the original signature.

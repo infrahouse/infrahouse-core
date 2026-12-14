@@ -141,8 +141,22 @@ Deregistering runners
 For one runner, ``gha.deregister_runner(runner)`` removes its registration.
 A DELETE that returns 404 raises ``IHGitHubRunnerNotFound``, including when
 GitHub removed the runner but the response was lost and a retry got 404.
-The exception is a ``requests.HTTPError`` with the original response and
-the underlying HTTP error as its cause.
+
+Both deregistration methods try DELETE first. Only a 422 triggers a GET
+by ID in the same organization, using the manager's credentials. This
+lookup bypasses the 10-second cache and uses the usual transient retries.
+GitHub's message and the runner's online or offline status play no part.
+
+- If GitHub reports ``busy=True``, ``IHGitHubRunnerBusy`` carries the DELETE 422.
+- If the runner is idle, the original DELETE error propagates unchanged.
+- If the GET returns 404, ``IHGitHubRunnerNotFound`` carries that GET response.
+- Any other lookup failure propagates to the caller.
+
+Both named exceptions are ``requests.HTTPError`` subclasses and keep the
+original HTTP error as their cause. Catch ``IHGitHubRunnerBusy`` from
+``infrahouse_core.exceptions`` to retry under your own deadline. The caller
+chooses the delay and what to do on timeout. The library never waits for
+a runner to become idle or repeats a DELETE because of a 422.
 
 Deleting inside a loop over a listing can skip runners. GitHub numbers its
 pages, so a deletion on page one can move a runner from page two onto the
@@ -160,10 +174,9 @@ filtering fails, the error propagates before any DELETE. Finishing the scan
 first prevents this sweep's own deletes from shifting pages. Concurrent
 changes by other processes can still cause the scan to miss runners.
 
-The sweep deletes in input order and continues past a DELETE that raises
-``IHGitHubRunnerNotFound``. Any other failure stops the sweep immediately.
-Earlier deletions stand. The caller decides how to handle busy runners
-and whether to retry a 422 response.
+The sweep deletes in input order and continues past a 404 from either
+the DELETE or the follow-up GET. ``IHGitHubRunnerBusy`` and all other
+failures stop the sweep immediately. Earlier deletions stand.
 
 
 Caching Behaviour

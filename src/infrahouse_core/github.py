@@ -51,7 +51,11 @@ from urllib3.util import Retry
 
 from infrahouse_core.aws import get_client
 from infrahouse_core.aws.secretsmanager import Secret
-from infrahouse_core.exceptions import IHGitHubRunnerNotFound, IHGitHubTokenScopeError
+from infrahouse_core.exceptions import (
+    IHGitHubRunnerBusy,
+    IHGitHubRunnerNotFound,
+    IHGitHubTokenScopeError,
+)
 
 LOG = getLogger(__name__)
 
@@ -221,8 +225,8 @@ class GitHubActionsRunner:
         request leaves the previous expiry unchanged. The first lookup
         establishes the registration snapshot if needed.
 
-        For example, after an ambiguous 422 response to DELETE, call this
-        before checking whether the runner picked up a job.
+        Deregistration checks a DELETE 422 with its own fresh lookup.
+        Callers need no explicit refresh before or after the DELETE.
 
         :raises IHGitHubRunnerNotFound: If GitHub returns 404 for this runner.
         :raises requests.HTTPError: For other HTTP errors after retries.
@@ -368,11 +372,16 @@ class GitHubActions:
         terminating its host. Use :meth:`deregister_runners` to remove
         multiple runners from a paginated listing.
 
+        A DELETE 422 triggers a fresh lookup by ID. Catch
+        :class:`~infrahouse_core.exceptions.IHGitHubRunnerBusy` to retry
+        under your own deadline. This method never waits for a job to finish.
+
         :param runner: The runner to deregister.
-        :raises IHGitHubRunnerNotFound: If GitHub returns 404, including
-            when it removed the runner but the response was lost and the
-            retry found it gone.
-        :raises requests.HTTPError: For other HTTP errors after retries.
+        :raises IHGitHubRunnerBusy: If the lookup reports the runner busy.
+        :raises IHGitHubRunnerNotFound: If the DELETE or lookup returns 404,
+            including when a DELETE retry finds the runner gone.
+        :raises requests.HTTPError: For the original 422 if the runner is
+            idle, or for other HTTP errors after retries.
         """
         self._deregister_runner_by_id(runner.runner_id)
 
@@ -385,13 +394,16 @@ class GitHubActions:
         A filtered listing needs one page of metadata plus one ID per
         match. If listing or filtering fails, no DELETE is sent.
 
-        A runner already gone counts as removed. Any other failure stops
-        the sweep and leaves earlier deletions in place.
+        A 404 from the DELETE or the lookup after a 422 counts as removed.
+        Any other failure stops the sweep and leaves earlier deletions in
+        place. The caller decides when to retry and how long to wait.
 
         :param runners: Runners to deregister, such as the iterator from
             :meth:`find_runners_by_label`.
-        :raises requests.HTTPError: For DELETE errors other than 404,
-            including 422 if a runner is busy.
+        :raises IHGitHubRunnerBusy: If a fresh lookup after a DELETE 422
+            reports the runner busy.
+        :raises requests.HTTPError: For an idle runner's 422 or other
+            HTTP failures during deregistration.
         """
         runner_ids = [runner.runner_id for runner in runners]
         for runner_id in runner_ids:
@@ -454,11 +466,14 @@ class GitHubActions:
 
     def _deregister_runner_by_id(self, runner_id: int) -> None:
         """
-        Delete a runner registration without fetching its metadata.
+        Delete first. Only a 422 warrants a fresh lookup of the runner's
+        busy flag, regardless of status or error message.
 
         :param runner_id: The numeric ID of the runner to deregister.
-        :raises IHGitHubRunnerNotFound: If GitHub returns 404 for this runner.
-        :raises requests.HTTPError: For other HTTP errors after retries.
+        :raises IHGitHubRunnerBusy: With the DELETE response if the runner is busy.
+        :raises IHGitHubRunnerNotFound: If the DELETE or lookup returns 404.
+        :raises requests.HTTPError: For the original 422 if idle or any
+            other HTTP error after retries.
         """
         response = _request(
             "DELETE",
@@ -471,6 +486,9 @@ class GitHubActions:
         except HTTPError as err:
             if response.status_code == 404:
                 raise IHGitHubRunnerNotFound(str(err), response=response) from err
+            # An ID-only runner has no cached state. Its first busy read fetches this organization's runner once.
+            if response.status_code == 422 and GitHubActionsRunner(runner_id, self._github).busy:
+                raise IHGitHubRunnerBusy(str(err), response=response) from err
             raise
 
     def _get_github_runners(self) -> Iterator[GitHubActionsRunner]:
