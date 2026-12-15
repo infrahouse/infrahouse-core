@@ -77,13 +77,26 @@ def test_revoked_token(aws_config, token_cache_dir, fake_aws):
     assert not fake_aws.sts_authorizations
 
 
-@pytest.mark.parametrize("content, error", [("{not json", KeyError), ("", KeyError), ("null", TypeError)])
-def test_corrupt_token_file_is_not_an_sso_error(aws_config, token_cache_dir, content, error):
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{not json",
+        "",
+        "null",
+        json.dumps({"startUrl": START_URL, "region": SSO_REGION, "accessToken": "some-access-token"}),
+        json.dumps(
+            {"startUrl": START_URL, "region": SSO_REGION, "accessToken": "some-access-token", "expiresAt": "never"}
+        ),
+    ],
+    ids=["not-json", "empty", "null", "no-expires-at", "bad-expires-at"],
+)
+def test_corrupt_token_file_is_a_token_load_error(aws_config, token_cache_dir, content):
     """
-    A corrupt token file raises KeyError or TypeError, not SSOError, so get_aws_session doesn't log in again over it.
+    A corrupt token file raises SSOTokenLoadError, an SSOError, as a missing one does: get_aws_session logs in again
+    and replaces it. Since botocore 1.45; before, a KeyError or TypeError got out, and get_aws_session raised it.
     """
     write_token_file(token_cache_dir, content)
 
-    with pytest.raises(error) as exc_info:
+    with pytest.raises(SSOTokenLoadError, match="is invalid") as exc_info:
         load_token()
-    assert not isinstance(exc_info.value, (SSOError, TokenRetrievalError))
+    assert isinstance(exc_info.value, SSOError)

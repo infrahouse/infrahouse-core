@@ -35,7 +35,9 @@ license = {text = "Apache Software License 2.0"}
 dependencies = [
     # PKCS#7 parsing, to verify EC2 instance identity documents (cryptography can sign PKCS#7, not verify it).
     "asn1crypto ~= 1.5",
-    "boto3 ~= 1.36",
+    # 1.45: botocore reports a corrupt SSO token file as SSOTokenLoadError, so get_aws_session logs in again over it
+    # (tests/aws/sso_login/test_botocore_contract.py). Older versions let a KeyError or TypeError out.
+    "boto3 ~= 1.45",
     "cached-property ~= 2.0",
     # cryptography is a transitive dependency (PyGithub -> pyjwt[crypto]). This
     # is a deliberate security-motivated exception to the "pin to major with ~="
