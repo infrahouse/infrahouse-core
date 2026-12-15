@@ -23,7 +23,9 @@ from .conftest import (
     ACCESS_TOKEN,
     PROFILE_A,
     PROFILE_B,
+    SSO_REGION,
     SSO_SESSION,
+    START_URL,
     FakeAWS,
     write_cli_token,
 )
@@ -43,11 +45,24 @@ def caught(monkeypatch) -> list:
     return errors
 
 
+# Token files botocore can't read: not JSON, empty, null, and an expiresAt it can't parse.
+CORRUPT_TOKENS = {
+    "not-json": "{not json",
+    "empty": "",
+    "null": "null",
+    "bad-expires-at": json.dumps(
+        {"startUrl": START_URL, "region": SSO_REGION, "accessToken": "corrupt-access-token", "expiresAt": "never"}
+    ),
+}
+
+
 @pytest.mark.parametrize(
     "token_state, error_class, old_token_sent",
     [
         # No token file at all.
         ("missing", SSOTokenLoadError, False),
+        # A corrupt token file, which the login replaces.
+        *((state, SSOTokenLoadError, False) for state in CORRUPT_TOKENS),
         # Expired, with no refresh fields: botocore can't refresh it.
         ("expired", TokenRetrievalError, False),
         # Not expired, but GetRoleCredentials answers 401: revoked, or the SSO session ended. This used to crash ih-aws.
@@ -57,7 +72,11 @@ def caught(monkeypatch) -> list:
 def test_logs_in_when_botocore_cannot_use_the_token(
     aws_config, oidc, browser, fake_aws, token_cache_dir, caught, token_state, error_class, old_token_sent
 ):
-    if token_state == "expired":
+    if token_state in CORRUPT_TOKENS:
+        token_path = write_cli_token(token_cache_dir, "unused", expires_in=4 * 3600)
+        with open(token_path, "w", encoding="utf-8") as token_file:
+            token_file.write(CORRUPT_TOKENS[token_state])
+    elif token_state == "expired":
         write_cli_token(token_cache_dir, "expired-access-token", expires_in=-3600)
     elif token_state == "revoked":
         write_cli_token(token_cache_dir, "revoked-access-token", expires_in=4 * 3600)
