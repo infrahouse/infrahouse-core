@@ -246,15 +246,16 @@ def get_aws_session(aws_config: AWSConfig, aws_profile: str, aws_region: str, us
     refreshes the token when it can. ``aws sso login``, ``aws`` and terraform share that token, so after one login no
     profile of the same sso-session asks for another approval.
 
-    If botocore can't use the cached token, because there is none, it expired and can't be refreshed, or AWS rejects
-    it (e.g. the SSO session ended), it raises an ``SSOError`` or ``TokenRetrievalError``. Then
-    :func:`~infrahouse_core.aws.sso_login.aws_sso_login` logs in and saves a new token.
+    If botocore can't use the cached token, because there is none, the file is corrupt (not JSON, ``null``, or an
+    ``expiresAt`` it can't parse), it expired and can't be refreshed, or AWS rejects it (e.g. the SSO session ended),
+    it raises an ``SSOError`` or ``TokenRetrievalError``. Then :func:`~infrahouse_core.aws.sso_login.aws_sso_login`
+    logs in and saves a new token, which replaces the file, as ``aws sso login`` does. botocore 1.45 reports a corrupt
+    file as ``SSOTokenLoadError``, as it does a missing one; older versions let a ``KeyError`` or ``TypeError`` out.
 
     When there are no credentials at all (``NoCredentialsError``), or AWS rejects them because they expired or it
     doesn't know them (``ExpiredToken``, ``ExpiredTokenException``, ``InvalidClientTokenId``,
     ``UnrecognizedClientException``), it logs one error that says where the credentials came from, the environment or
-    a profile, and what to do, and exits with status 1. Any other error is raised as it is, including a ``KeyError``
-    or ``TypeError`` from a corrupt token file.
+    a profile, and what to do, and exits with status 1. Any other error is raised as it is.
 
     The session's region is ``aws_region``. If that is None, botocore resolves it, ``AWS_DEFAULT_REGION`` before the
     profile's ``region``, whether or not a login ran.
