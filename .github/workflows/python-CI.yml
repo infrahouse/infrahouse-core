@@ -1,29 +1,17 @@
 ---
+# The library's CI: infrahouse/workflows' python-ci.yml, at v1, which pins the actions it runs.
+# make bootstrap, make lint and make test, on each Python version, on ubuntu-24.04 (the workflow's default).
 name: Python Continuous Integration
 
 on:  # yamllint disable-line rule:truthy
-    pull_request:
-        branches: ["main"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
-    check:
-        runs-on: ubuntu-24.04
-        strategy:
-            matrix:
-                python-version: ["3.11", "3.12", "3.13"]
-        steps:
-            - uses: actions/checkout@v6
-            - name: Set up Python ${{ matrix.python-version }}
-              uses: actions/setup-python@v6
-              with:
-                  python-version: ${{ matrix.python-version }}
-
-            - name: Install dependencies
-              run: |
-                  make bootstrap
-            - name: Linters
-              run: |
-                  make lint
-            - name: Unit tests
-              run: |
-                  make test
+  python:
+    uses: infrahouse/workflows/.github/workflows/python-ci.yml@v1
+    with:
+      python-versions: '["3.11", "3.12", "3.13"]'
