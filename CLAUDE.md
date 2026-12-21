@@ -159,6 +159,12 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   ASCII (`[!-~]+`), which can't be sent in a header and so is neither checked nor revoked (requests would refuse it
   with an error that quotes it). No message, repr or log holds the token. A `GitHubTokenSource` that can't limit a
   token to repositories raises `NotImplementedError` for them, never ignores them
+- `github_app_kms/` - Package data, no code (SEC-46 slice 4): `import-key-material.sh` and `check-key.sh`, steps 3
+  and 4 of the runbook `docs/github_app_kms.rst` ("GitHub App key in KMS"), which shows them with `literalinclude`.
+  terraform-aws-actions-runner's `kms` test runs them from the installed package (`importlib.resources`), so a
+  change to them is a change to that test: keep their file names and variables (`KEY_ARN`, `PEM_FILE`,
+  `GITHUB_APP_ID`). `tests/github_app_kms/` checks the runbook includes them, has no copy of them, and that the built
+  sdist and wheel carry them; the scripts need bash 4 or later (macOS's bash 3.2 exits 0 on an unset variable)
 - `registration_token_delivery/` - Runner registration token delivery over SSM (SEC-46 slice 3). `protocol.py`
   holds the paths and the exit codes, and `DeliveryProtocol` builds the two commands the sender runs on the instance.
   The SSM agent runs `AWS-RunShellScript` with `sh` (dash on Ubuntu) and the scripts are bash, so each command is

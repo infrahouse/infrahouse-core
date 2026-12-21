@@ -8,6 +8,7 @@ Welcome to InfraHouse Core's documentation!
    readme
    installation
    usage
+   github_app_kms
    architecture
    migration
    modules
