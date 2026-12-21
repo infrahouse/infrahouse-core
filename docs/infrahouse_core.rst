@@ -8,6 +8,7 @@ Subpackages
    :maxdepth: 4
 
    infrahouse_core.aws
+   infrahouse_core.github_app_kms
    infrahouse_core.orchestrator
    infrahouse_core.registration_token_delivery
 

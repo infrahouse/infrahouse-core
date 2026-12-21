@@ -271,7 +271,9 @@ taken for all of them, and so is a name with its owner (``my-org/my-repo``).
 
 The KMS key must have key spec ``RSA_2048`` and key usage ``SIGN_VERIFY``, with its key material imported from the
 App's private key (``Origin=EXTERNAL``). GitHub generates the App key and doesn't accept one made elsewhere, so the key
-can't be generated in KMS.
+can't be generated in KMS. The runbook
+`GitHub App key in KMS <https://infrahouse-core.readthedocs.io/en/latest/github_app_kms.html>`_ imports it, checks it
+and says which credential to use where. Its commands ship in the package, in ``infrahouse_core/github_app_kms/``.
 
 The caller needs ``kms:Sign`` on the key, limited to the signing algorithm that ``KMSSigner`` uses. The key policy
 must allow it too, for example the default key policy, which delegates to IAM:
