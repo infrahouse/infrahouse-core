@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Step 3 of "GitHub App key in KMS": import a GitHub App's private key into a KMS key.
-# https://infrahouse-core.readthedocs.io/en/latest/github_app_kms.html
+# https://infrahouse-core.readthedocs.io/en/stable/github_app_kms.html
 # Set KEY_ARN to the KMS key's ARN and PEM_FILE to the App's private key, then run this file with bash,
 # or paste the commands below into bash: they run in a subshell, so they leave the shell as it was.
 (
