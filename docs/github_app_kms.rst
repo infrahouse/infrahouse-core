@@ -22,16 +22,21 @@ the App's key must not be copyable, and each caller must use no more of the App 
 * **An App key in Secrets Manager**, through :class:`~infrahouse_core.github.PEMSecretSigner` or
   :func:`~infrahouse_core.github.get_tmp_token`, is for existing callers. Whoever can read the secret can copy the
   key, and the copy works from anywhere until the key is deleted on GitHub.
-* **A personal access token** only where a GitHub App can't be used. It is long-lived, acts as a user, and can be
-  copied like a PEM.
+* **A personal access token** is kept for existing callers, and is not for new work. It is long-lived, acts as a
+  user, and can be copied like a PEM.
 * **GITHUB_TOKEN** inside one repository: a workflow's own token is fine for work in the workflow's repository. It
   can't write to another repository, and the events it causes don't start workflows.
 * **One App per purpose.** ``kms:Sign`` on an App's key is all of that App's power: the App's permissions and the
   repositories it is installed on are the only hard limit on a caller. Give each App the fewest permissions that
   work, and install it only where it writes.
+* **One IAM role per caller.** The role that may sign is used by that caller only. A GitHub Actions workflow assumes
+  it through GitHub OIDC, with a trust policy that pins the repository and the trigger that may use it, for example
+  a release tag or an environment. Never grant ``kms:Sign`` to a runner's instance role: every job on the runner's
+  pool can use that role, so it identifies the pool, not the job.
 * **A down-scoped token per call.** Pass ``permissions``, and ``repositories`` where it applies, to
   :meth:`~infrahouse_core.github.GitHubAppTokenSource.installation_token`: what the call needs, nothing more. An
-  installation token lasts an hour. Use it in the job that minted it.
+  installation token lasts an hour. Use it in the job that minted it. In GitHub Actions, mask it
+  (``::add-mask::``) before any other step can see it, and never put it in a step output.
 * **Nothing in Terraform state.** No App key and no token goes through Terraform: ``aws_kms_external_key`` takes the
   key material as an argument, and a secret value that Terraform writes is in its state. Terraform may create the KMS
   key, its key policy and the IAM grants.
@@ -109,8 +114,11 @@ Steps
 
    It prints the App's slug. The JWT is passed to ``curl`` in a file, so it doesn't show up in the process list.
 
-5. **Configure the caller.** Give the caller's IAM role, and no other principal, ``kms:Sign`` on the key, for the one
-   signing algorithm :class:`~infrahouse_core.github.KMSSigner` uses:
+5. **Configure the caller.** Give the caller's own IAM role, and no other principal, ``kms:Sign`` on the key, for the
+   one signing algorithm :class:`~infrahouse_core.github.KMSSigner` uses. That role is used by this caller only: for
+   a GitHub Actions workflow, a role assumed through GitHub OIDC whose trust policy pins the repository and the
+   trigger, and never a runner's instance role, which every job on the pool can use (see "One IAM role per caller"
+   above).
 
    .. code-block:: terraform
 
