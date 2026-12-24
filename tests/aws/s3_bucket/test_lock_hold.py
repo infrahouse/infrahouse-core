@@ -499,6 +499,48 @@ def test_calls_that_hang_do_not_keep_the_holder_from_knowing(clock, s3, bucket_o
     assert len(s3.written) == 1
 
 
+@pytest.mark.parametrize("answer", ["412", "409"])
+def test_takeover_during_a_slow_delete_is_no_loss(clock, s3, bucket_of, answer):
+    """
+    The block ends at 1 s, with the lock, and the release's look finds it. The delete then takes 16 s: it is held up
+    on its way, or S3 answers it late with 409. The lease runs out meanwhile, and another caller takes the lock
+    over at 16 s, as it may. The delete is refused, or sent again after a look, and the next look finds the other
+    holder's lock. That look comes after the lease, so it is no loss: the old context exits normally, having deleted
+    nothing, and the new holder's lock is as it was.
+    """
+    holder = s3.client()
+    started = clock.monotonic()
+    taking = ExitStack()
+    alarm = clock.event_class()
+
+    def take_over_at_16_seconds() -> None:
+        alarm.wait(15)
+        taking.enter_context(bucket_of(s3.client()).lock(KEY, timeout=0, lease=LEASE))
+
+    with bucket_of(holder).lock(KEY, lease=LEASE) as held:
+        clock.advance_to(started, 1)
+        if answer == "412":
+            holder.faults = [Fault("delete_object", before=16)]
+        else:
+            holder.faults = [Fault("delete_object", lands=False, answer=Errors.conflict("delete_object"), after=16)]
+        clock.thread_class(target=take_over_at_16_seconds).start()
+    assert not held.lost
+    held.check()
+    looks, deletes = holder.made("get_object"), holder.made("delete_object")
+    assert [call.at - started for call in looks] == [1, 17 if answer == "412" else 17.25]
+    assert len(deletes) == 1 and deletes[0].arguments["IfMatch"] == s3.etag_of(s3.written[0])
+    assert deletes[0].error.response["Error"]["Code"] == (
+        "PreconditionFailed" if answer == "412" else "ConditionalRequestConflict"
+    )
+    # The new holder's lock is there, and it is still its holder's.
+    new_holder = json.loads(s3.content(KEY))
+    assert new_holder["holder"] != json.loads(s3.written[0])["holder"] and new_holder["write"] >= 2
+    clock.advance(LEASE)
+    assert json.loads(s3.content(KEY))["holder"] == new_holder["holder"]
+    taking.close()
+    assert s3.content(KEY) is None
+
+
 def test_block_that_ended_with_the_lock_is_not_told_it_lost_it_during_the_release(clock, s3, bucket_of):
     """
     The block ends at 12.5 s, with the lock, while a renewal waits for an answer. The release waits for the renewal
@@ -590,7 +632,10 @@ def test_renewal_answered_too_late_loses_the_lock_though_nobody_asked_meanwhile(
 
 
 def test_lock_that_is_gone_is_lost(clock, s3, bucket_of):
-    """Somebody deletes the lock's object: the next renewal finds no lock, and the holder has lost it."""
+    """
+    Somebody deletes the lock's object. S3 answers the next renewal with 404: there is no lock. That is final, so
+    the holder has lost the lock with that answer, without a look at the lock.
+    """
     holder = s3.client()
     with pytest.raises(IHS3LockLost, match="S3 refused its renewal: the lock is gone"):
         with bucket_of(holder).lock(KEY, lease=LEASE) as held:
@@ -598,9 +643,46 @@ def test_lock_that_is_gone_is_lost(clock, s3, bucket_of):
             assert not held.lost
             clock.advance(INTERVAL)
             assert holder.made("put_object")[1].error.response["Error"]["Code"] == "NoSuchKey"
-            assert held.lost
+            assert held.lost and holder.made("get_object") == []
             clock.advance(LEASE)
             assert len(holder.made("put_object")) == 2
+    assert s3.content(KEY) is None
+
+
+@pytest.mark.parametrize("look", ["slow", "failing"])
+def test_renewal_answered_with_404_loses_the_lock_whatever_a_look_would_say(clock, s3, bucket_of, look):
+    """
+    The lock's object is deleted, and the holder's next look at the lock would take 20 s, or fail. The renewal of
+    3.75 s is answered with 404, and the holder has lost the lock right then: it doesn't wait for a look to tell it.
+    Another caller creates the lock at 4.75 s. At no moment do both believe they have it. The old block ends with
+    IHS3LockLost, and the new holder's lock is as it was.
+    """
+    old, new = s3.client(), s3.client()
+    started = clock.monotonic()
+    slow_or_failing = (
+        Fault("get_object", after=20)
+        if look == "slow"
+        else Fault("get_object", lands=False, answer=Errors.read_timeout())
+    )
+    with pytest.raises(IHS3LockLost, match="S3 refused its renewal: the lock is gone"):
+        with bucket_of(old).lock(KEY, lease=LEASE) as held:
+            s3.client().delete_object(Bucket=BUCKET, Key=KEY)
+            old.faults = [slow_or_failing]
+            clock.advance_to(started, INTERVAL)
+            assert held.lost and old.made("get_object") == []
+            with pytest.raises(IHS3LockLost):
+                held.check()
+
+            clock.advance_to(started, 4.75)
+            taking = ExitStack()
+            taken = taking.enter_context(bucket_of(new).lock(KEY, timeout=0, lease=LEASE))
+            assert held.lost and not taken.lost
+            new_content = s3.content(KEY)
+    # The old holder's release looked, slowly or not at all, and deleted nothing.
+    assert old.made("delete_object") == [] and len(old.made("put_object")) == 2
+    assert json.loads(s3.content(KEY))["holder"] == json.loads(new_content)["holder"]
+    assert not taken.lost
+    taking.close()
     assert s3.content(KEY) is None
 
 

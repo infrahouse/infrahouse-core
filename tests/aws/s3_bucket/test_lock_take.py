@@ -316,6 +316,25 @@ def test_takeover_is_refused_when_the_holder_renewed_between_the_look_and_the_wr
     assert s3.content(KEY) is None
 
 
+def test_expired_lock_that_goes_before_the_takeover_is_created_at_the_next_try(clock, s3, bucket_of):
+    """
+    The expired lock is deleted between the taker's look and its write. S3 answers the takeover with 404: there is
+    no lock to replace, which is final, so the taker doesn't look again. Its next try creates the lock.
+    """
+    s3.leave_a_lock(KEY)
+    clock.advance(LEASE + 1)
+    taker = s3.client()
+    taker.faults = [Fault("get_object", then=lambda: s3.client().delete_object(Bucket=BUCKET, Key=KEY))]
+    with bucket_of(taker).lock(KEY, timeout=30, lease=LEASE) as taken:
+        assert not taken.lost
+        writes = taker.made("put_object")
+        assert [call.arguments.get("IfNoneMatch") for call in writes] == ["*", None, "*"]
+        assert writes[1].error.response["Error"]["Code"] == "NoSuchKey"
+        assert len(taker.made("get_object")) == 1 and clock.sleeps == [1]
+        assert json.loads(s3.content(KEY))["write"] == 3
+    assert s3.content(KEY) is None
+
+
 def test_many_threads_at_a_free_lock_have_one_winner(clock, s3, bucket_of):
     """Of many callers that try at the same moment, exactly one creates the lock, every time."""
     s3.jitter = 0.002

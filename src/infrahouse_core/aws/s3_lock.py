@@ -30,9 +30,10 @@ slow and for S3's servers not agreeing on the time.
 through its lease knows on waking, without S3, that the lock is lost.
 
 **A lost answer.** S3 can take a write whose answer never arrives. The same request is then sent again, by botocore
-or by the renewal thread, and S3 refuses it, because the first one landed. So a refused write is followed by a look:
-if the lock's content is this holder's latest write, the write succeeded. A write whose outcome isn't known keeps its
-content and its start time until it is.
+or by the renewal thread, and S3 refuses it with 412, because the first one landed. So a write refused with 412 is
+followed by a look: if the lock's content is this holder's latest write, the write succeeded. A write whose outcome
+isn't known keeps its content and its start time until it is. A 404 needs no look: there is no lock, which no lost
+answer explains, so a renewal answered with it has lost the lock at once.
 
 **A call that doesn't end.** botocore's timeouts are for a connection and for each wait for data, not for a call:
 name resolution isn't under them, and a server that answers a byte at a time never trips them. So a renewal runs in
@@ -84,10 +85,6 @@ _PRECONDITION_FAILED = "PreconditionFailed"
 _NO_SUCH_KEY = "NoSuchKey"
 #: 409: another request on the same key was in flight. The request is sent again.
 _CONFLICT = "ConditionalRequestConflict"
-#: The two answers by which S3 refuses a conditional write. They are spelled out again because
-#: ``tests/aws/test_error_codes.py`` reads the codes a module compares with from literals.
-_REFUSALS = frozenset({"PreconditionFailed", "NoSuchKey"})
-
 #: Seconds before a request that S3 answered with 409 is sent again, and how many times a release sends its delete.
 _CONFLICT_PAUSE = 0.25
 _CONFLICT_ATTEMPTS = 5
@@ -391,8 +388,9 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
 
         The clock is asked once more, first: the block is over, and the time the release itself takes doesn't lose
         the lock. S3 still can: a lock that is gone, or another holder's, when the release looks at it was lost, if
-        the holder's lease was still running at that look. After a release that waited past the lease, it only
-        means that the lease ran out, after the block.
+        the holder's lease was still running at that very look, the first or a later one. At a look after the lease,
+        because the release had to wait or its delete was slow, it only means that the lease ran out, after the
+        block.
 
         A lock that is lost is not an error here: :meth:`check` says so afterwards. Without a lock to release, it
         does nothing: before :meth:`acquire`, or a second time.
@@ -415,9 +413,7 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         for call in self._given_up:
             call.finish()
         try:
-            seen = self._look()
-            lease_was_running = monotonic() < self._expires
-            not_this_holders = self._delete(seen)
+            self._delete()
         except Exception as error:  # pylint: disable=broad-exception-caught
             # Any error, not only S3's and botocore's: credentials that can't be refreshed raise a RuntimeError. It
             # must not replace the exception of the block, or hide that the lock was lost. Otherwise it is raised.
@@ -426,14 +422,6 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
             if not (quiet or lost):
                 raise
             LOG.warning("Couldn't delete the lock %s, its lease will end it: %r", self, error)
-            return
-        if not_this_holders is None:
-            LOG.info("Released the lock %s", self)
-        elif lease_was_running:
-            LOG.warning("Didn't release the lock %s: %s", self, not_this_holders)
-            self._lose(f"at its release, {not_this_holders}")
-        else:
-            LOG.info("The lease of the lock %s was over when its release looked at it: %s", self, not_this_holders)
 
     # --- Private properties ---
 
@@ -493,32 +481,42 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         self._sent = monotonic()
         self._settled = False
 
-    def _delete(self, seen: Optional[_Version]) -> Optional[str]:
+    def _delete(self) -> None:
         """
-        Delete the lock if it is still this holder's, on the version that a look found.
+        Delete the lock if it is still this holder's: a look, then a delete on the version the look found, and
+        another look whenever S3 refuses that delete or answers 409.
 
-        :param seen: What the release's first look found.
-        :return: ``None`` when the lock was this holder's and is deleted. That includes a delete that finds no lock
-            after a look had found this holder's: S3 had deleted it and the answer was lost (404, or, in a
-            versioned bucket, 412 for the delete marker and no lock at the next look). Otherwise what the look found
-            in its place, for the log.
+        A delete that finds no lock, after a look had found this holder's, succeeded: S3 had deleted it and the
+        answer was lost (404, or, in a versioned bucket, 412 for the delete marker and no lock at the next look).
+
+        A look that finds no lock before that, or another holder's, deletes nothing. It is a loss if the holder's
+        lease was still running when that look was answered: nobody could take the lock over by then. After the
+        lease it isn't: the lock ran out during the release, after the block.
         """
         seen_own = False
         refused: Optional[str] = None
         conflicts = 0
         while True:
-            if seen is None:
-                return None if seen_own else "the lock was gone"
-            if seen.etag != self._etag and seen.content != self._content:
-                return f"it was another holder's, {seen.holder}"
+            seen = self._look()
+            lease_was_running = monotonic() < self._expires
+            if seen is None and seen_own:
+                break
+            if seen is None or (seen.etag != self._etag and seen.content != self._content):
+                found = "the lock was gone" if seen is None else f"it was another holder's, {seen.holder}"
+                if lease_was_running:
+                    LOG.warning("Didn't release the lock %s: %s", self, found)
+                    self._lose(f"at its release, {found}")
+                else:
+                    LOG.info("The lease of the lock %s was over when its release looked at it: %s", self, found)
+                return
             seen_own = True
             try:
                 self._client.delete_object(Bucket=self._bucket_name, Key=self._key, IfMatch=seen.etag)
-                return None
+                break
             except ClientError as error:
                 code = error.response["Error"]["Code"]
                 if code == _NO_SUCH_KEY:
-                    return None
+                    break
                 if code == _CONFLICT and conflicts < _CONFLICT_ATTEMPTS - 1:
                     conflicts += 1
                     sleep(_CONFLICT_PAUSE)
@@ -528,7 +526,7 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
                     raise
                 else:
                     refused = seen.etag
-            seen = self._look()
+        LOG.info("Released the lock %s", self)
 
     def _expired(self, seen: _Version) -> bool:
         """
@@ -602,24 +600,6 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
                 cause,
             )
         return lost or late
-
-    def _put(self, content: bytes, **condition: str) -> Optional[str]:
-        """
-        Send a write under a condition.
-
-        :param content: The write's content.
-        :return: The ETag S3 gave it, or ``None`` when S3 refused it: another version is there (412), or none (404).
-        """
-        try:
-            answer = self._client.put_object(
-                Bucket=self._bucket_name, Key=self._key, Body=content, ContentType="application/json", **condition
-            )
-        except ClientError as error:
-            code = error.response["Error"]["Code"]
-            if code in _REFUSALS:
-                return None
-            raise
-        return answer["ETag"]
 
     def _renew(self) -> None:
         """
@@ -704,12 +684,23 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         nothing of the lock's state, so a call of it that was given up does no harm when it ends.
 
         :param content: The write's content.
-        :return: The write's ETag, when S3 took it or had taken it already (a lost answer). Otherwise ``None`` and
-            what a look found in its place, ``None`` for no lock.
+        :return: The write's ETag, when S3 took it, or had taken it already: after a 412, a look that finds this
+            content there (a lost answer). Otherwise ``None`` and what is in its place: after a 412, what the look
+            found; after a 404, ``None`` without a look, since S3 has said that there is no lock.
         """
-        etag = self._put(content, **condition)
-        if etag is not None:
-            return etag, None
+        try:
+            answer = self._client.put_object(
+                Bucket=self._bucket_name, Key=self._key, Body=content, ContentType="application/json", **condition
+            )
+        except ClientError as error:
+            code = error.response["Error"]["Code"]
+            if code == _NO_SUCH_KEY:
+                # Not a lost answer: had S3 taken this write before, the lock would be there.
+                return None, None
+            if code != _PRECONDITION_FAILED:
+                raise
+        else:
+            return answer["ETag"], None
         seen = self._look()
         if seen is not None and seen.content == content:
             LOG.debug("S3 refused a write of the lock %s that it had taken already", self)
