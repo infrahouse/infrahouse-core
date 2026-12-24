@@ -64,8 +64,8 @@ The lock is one object, and S3's conditional requests hold it, as they hold Terr
 * **Take over.** A lock that wasn't written for a whole lease is replaced, with ``If-Match`` on the version whose age
   was read: only one of many callers gets it, and none does if the holder renewed meanwhile.
 * **Release.** At the end of the block, whether it raised or not: a look, then ``DeleteObject`` with ``If-Match``.
-  Nobody deletes another holder's lock, and a lock that is gone or another holder's at that look was lost. A process
-  that is killed leaves its lock, and the lease ends it.
+  Nobody deletes another holder's lock, and a lock that is gone or another holder's at that look, while the holder's
+  lease still ran, was lost. A process that is killed leaves its lock, and the lease ends it.
 
 The lock's age is S3's own: the ``Date`` header of an answer minus its ``Last-Modified``. No host's clock is in it.
 Both have a resolution of one second, so a caller takes a lock over only once its age reads a second more than the
@@ -118,8 +118,14 @@ One hanging call doesn't use up the lease. The lock's S3 client has its own time
 between one and five seconds, but botocore's timeouts are for a connection and for each wait for data, not for a
 call: name resolution isn't under them. So each renewal is a call in a thread of its own, and the renewal thread
 waits for it for an eighth of the lease, ten seconds at most, then gives it up and tries again. A call that was given
-up can't be interrupted. It may still be out when the block ends, and the release doesn't wait for it: if it reaches
-S3 after all, it is a write on a version that is gone, and S3 refuses it.
+up can't be interrupted. While the lock is held that does no harm: if it reaches S3 after all, it is a write on a
+version that a later write replaced, and S3 refuses it, or it is the write that the next try finds there.
+
+The release waits for every call that was given up, before it looks at the lock and deletes it. A release can fail,
+and then the lock stays as it is, with the version such a call is conditional on: the call would write the lock again
+after the block. So the end of the block can take as long as botocore takes to end those calls. Nothing writes the
+lock after it, and no thread is left, whether the release worked or not. A release that had to wait past the lease
+may find the lock gone or another holder's: that isn't a loss, since the block had the lock to its end.
 
 An error of the release never replaces the exception of the block: it is logged. After a block that ended normally
 with the lock, it is raised as it is.
