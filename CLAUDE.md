@@ -94,27 +94,34 @@ The library is organized into two main areas under `src/infrahouse_core/`:
 - `s3_bucket.py` / `s3_lock.py` - `S3Bucket.lock(key, timeout=30, lease=60)`, a lock that needs only the bucket
   (SEC-94): a context manager that yields an `S3Lock`. S3's conditional requests hold it. Take: `PutObject` with
   `If-None-Match: *`. Renew: a daemon thread, four times in a lease, with `If-Match` on the holder's last version.
-  Take over: `If-Match` on the version whose age was read. Release: `DeleteObject` with `If-Match`, after the thread
-  was joined. Every write has content no other write had (the holder's random ID and a counter, with host, PID and
-  lease, as JSON), since an ETag can be the MD5 of the content. A look is one `GetObject`: its ETag, its content, and
-  the age from that answer's `Date` minus `Last-Modified` (S3's clock, whole seconds). A taker takes over once
-  `age - 1 >= lease`. The holder counts on `monotonic()` from before the first attempt of its last successful write
-  was sent, and takes the lock for lost `max(2, 5% of the lease)` seconds before the lease is over, so always before
-  a taker can have it; a renewal answered after that is too late, and once lost the lock stays lost. `lost` makes no
-  call; `check()` raises `IHS3LockLost`; a block that ends normally after the loss raises it at its end, and the
-  block's own exception is never replaced (the release's error is then logged). A refused write (412, or 404) is
+  Take over: `If-Match` on the version whose age was read. Release: after the thread was joined, a look, then
+  `DeleteObject` with `If-Match` on the version it found. Every write has content no other write had (the holder's
+  random ID and a counter, with host, PID and lease, as JSON), since an ETag can be the MD5 of the content. A look
+  is one `GetObject`: its ETag, its content, and the age from that answer's `Date` minus `Last-Modified` (S3's
+  clock, whole seconds). A taker takes over once `age - 1 >= lease`, where the lease is the holder's, from the
+  lock's content, or the taker's own if that is longer. The holder counts on `monotonic()` from before the first
+  attempt of its last successful write was sent, and takes the lock for lost `max(2, 5% of the lease)` seconds
+  before the lease is over, so always before a taker can have it; a renewal answered after that is too late, and
+  once lost the lock stays lost. The next renewal is due a quarter of a lease after the last write was first sent,
+  not after its answer. `lost` makes no call; `check()` raises `IHS3LockLost`; a block that ends normally after the
+  loss raises it at its end, and the block's own exception is never replaced (the release's error is then logged).
+  The clock's last word is at the block's end, before the join: the time the release takes doesn't lose the lock,
+  but a lock that is gone or another holder's at the release's look was lost. A refused write (412, or 404) is
   followed by a look: when the content is the holder's latest write, S3 had taken it and the answer was lost, for
   taking, taking over and renewing. A write whose outcome isn't known is sent again with the same content and start
-  time. A release that finds no lock succeeded (404, or 412 for a versioned bucket's delete marker). Only
-  `PreconditionFailed`, `NoSuchKey` and `ConditionalRequestConflict` (409, sent again up to 5 times) are answers
-  about the lock: everything else, a 403 above all, is raised as it is, and `IHS3LockTimeout` means only a held
-  lock. A renewal that fails otherwise is logged and tried again after 1 s; when the lease runs out the last error
-  is the cause of `IHS3LockLost`. Both errors are under `IHS3Exception`. The lock has its own client: timeouts of
-  lease / 20 within 1 to 5 s and two attempts, with the bucket's `region`, `role_arn` and `session`. `MIN_LEASE` is
-  15 s. `docs/locks.rst` has the permissions and the limits. Tests: `tests/aws/s3_bucket/fake_s3.py` has `FakeS3`
-  (the conditions, MD5 ETags, its own clock) and `LockClock`, a timeline that runs the real renewal thread at its
-  timers, one thread at a time; the `clock` fixture puts it in place of `s3_lock`'s `monotonic`, `sleep`, `Event`
-  and `Thread`. No test waits in real time, and none calls AWS
+  time. A delete that finds no lock, after the look found the holder's, succeeded (404, or 412 for a versioned
+  bucket's delete marker). Only `PreconditionFailed`, `NoSuchKey` and `ConditionalRequestConflict` (409, sent again
+  up to 5 times, and by a waiting caller until its timeout) are answers about the lock: everything else, a 403
+  above all, is raised as it is, and `IHS3LockTimeout` means only a held lock. A renewal that fails otherwise is
+  logged and tried again after 1 s; when the lease runs out the last error is the cause of `IHS3LockLost`. An error
+  in the thread that isn't S3's or botocore's loses the lock at once. Both errors are under `IHS3Exception`. The
+  lock has its own client: timeouts of lease / 20 within 1 to 5 s and two attempts, with the bucket's `region`,
+  `role_arn` and `session`. `MIN_LEASE` is 15 s. `docs/locks.rst` has the permissions and the limits. Tests:
+  `tests/aws/s3_bucket/fake_s3.py` has `FakeS3` (the conditions, MD5 ETags, its own clock) and `LockClock`, a
+  timeline that runs the real renewal thread at its timers, one thread at a time; the `clock` fixture puts it in
+  place of `s3_lock`'s `monotonic`, `sleep`, `Event` and `Thread`. `LockClock` knows its threads by an attribute, not
+  by `threading.get_ident()`: Linux gives a new thread the identifier of one that ended. No test waits in real
+  time, and none calls AWS
 - `efs_file_system.py` - `EFSFileSystem(file_system_id)`, the ID from a `file-system/fs-...` ARN. `delete()` goes in
   the order EFS requires: access points, then mount targets, then a poll (module-level `monotonic` / `sleep`, patched
   in tests) until no mount target is left, raising `IHEFSMountTargetsTimeout` with the ones still there, then the file

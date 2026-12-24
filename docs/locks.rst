@@ -41,9 +41,13 @@ The S3 lock
 ``key`` is the lock's whole key in the bucket, and the key is the lock's alone: an object there that wasn't written
 for a lease is taken for an expired lock and replaced. ``timeout`` is how long to try; ``0`` tries once and doesn't
 wait. ``lease`` is how long the lock outlives a holder that died, at least 15 seconds
-(:data:`~infrahouse_core.aws.s3_lock.MIN_LEASE`); a smaller one is a ``ValueError``. Every caller of one lock must use
-the same lease: a taker judges the holder's lock by its own. The bucket's ``region``, ``role_arn`` and ``session``
-hold for the lock too.
+(:data:`~infrahouse_core.aws.s3_lock.MIN_LEASE`); a smaller one is a ``ValueError``. Callers of one lock may use
+different leases: a caller that finds the lock held judges it by its holder's lease, which is in the lock, or by its
+own if that is longer. The bucket's ``region``, ``role_arn`` and ``session`` hold for the lock too.
+
+The lock is renewed for as long as the block runs and the client's credentials last. With ``role_arn`` that is the
+assumed role's session, an hour unless the role says otherwise: for longer work, pass a ``session`` whose
+credentials refresh.
 
 How it works
 ------------
@@ -58,8 +62,9 @@ The lock is one object, and S3's conditional requests hold it, as they hold Terr
   or when no write has succeeded for a lease, e.g. because S3 can't be reached.
 * **Take over.** A lock that wasn't written for a whole lease is replaced, with ``If-Match`` on the version whose age
   was read: only one of many callers gets it, and none does if the holder renewed meanwhile.
-* **Release.** ``DeleteObject`` with ``If-Match``, at the end of the block, whether it raised or not. Nobody deletes
-  another holder's lock. A process that is killed leaves its lock, and the lease ends it.
+* **Release.** At the end of the block, whether it raised or not: a look, then ``DeleteObject`` with ``If-Match``.
+  Nobody deletes another holder's lock, and a lock that is gone or another holder's at that look was lost. A process
+  that is killed leaves its lock, and the lease ends it.
 
 The lock's age is S3's own: the ``Date`` header of an answer minus its ``Last-Modified``. No host's clock is in it.
 Both have a resolution of one second, so a caller takes a lock over only once its age reads a second more than the
@@ -82,7 +87,8 @@ believe it was alone. An exception of the block itself is never replaced.
     refuses when another holder published first.
 
     A host that is suspended doesn't count the pause on its monotonic clock. When it wakes, ``lost`` can be ``False``
-    although another holder has the lock, until S3 refuses the next renewal, a quarter of a lease later at most.
+    although another holder has the lock, until S3 refuses the next renewal, a quarter of a lease later at most, or
+    until the block ends and its release finds the lock gone or another holder's.
 
 Errors
 ------
@@ -92,13 +98,16 @@ Errors
   renewed, the last of them is its cause.
 * Everything else is botocore's own error, raised as it is and at once: S3's 403 for a missing permission, its 404 for
   a missing bucket, or a connection error. They never look like a busy lock, so no caller waits for a lock that it
-  could never take.
+  could never take. An error that is raised after S3 took the caller's write leaves that lock to its lease.
+* S3 answers 409 when another request on the same key was in flight. The request is sent again, and a caller that
+  waits for the lock goes on trying; a 409 that lasts to the end of the timeout is raised as it is.
 
 Both lock errors are under :class:`~infrahouse_core.aws.exceptions.IHS3Exception`.
 
 The renewal thread can't raise to the caller. A renewal that fails for any reason but a refusal is logged and tried
 again a second later. The lock's S3 client has its own timeouts, a twentieth of the lease and between one and five
-seconds, and sends a request twice at most, so one hanging call doesn't use up the lease.
+seconds, and sends a request twice at most, so one hanging call doesn't use up the lease. An error that isn't S3's or
+botocore's ends the thread: the lock is lost at once, with that error as the cause.
 
 Permissions
 -----------
