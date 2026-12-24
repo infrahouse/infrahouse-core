@@ -74,6 +74,7 @@ class LockClock(FakeClock):
         self._running = 0
         self._order = itertools.count()
         self._over = False
+        self._suspended = 0.0
 
     # --- Public properties ---
 
@@ -128,14 +129,30 @@ class LockClock(FakeClock):
             timeline = clock
             ended = False
 
+            def __init__(self, *arguments: Any, **named: Any) -> None:
+                super().__init__(*arguments, **named)
+                self.joining: List[_Parked] = []
+
             def join(self, timeout: Optional[float] = None) -> None:
-                """Let the time pass until the thread has ended, or for ``timeout`` seconds, as a join does."""
-                target = None if timeout is None else clock.now + timeout
-                clock._advance_until(lambda: self.ended, target)
+                """
+                Wait until the thread has ended, or for ``timeout`` seconds of the timeline. The test's thread lets
+                the time pass meanwhile, as a join that blocks does; a background thread is parked.
+                """
+                if clock._in_background():
+                    with clock._changed:
+                        if not self.ended and not clock._over:
+                            entry = clock._enter(timeout)
+                            self.joining.append(entry)
+                            clock._wait_for(entry)
+                            if entry in self.joining:
+                                self.joining.remove(entry)
+                else:
+                    target = None if timeout is None else clock.now + timeout
+                    clock._advance_until(lambda: self.ended, target)
+                    if not self.ended and target is not None:
+                        clock.now = max(clock.now, target)
                 if self.ended:
                     super().join()
-                elif target is not None:
-                    clock.now = max(clock.now, target)
 
             def start(self) -> None:
                 with clock._changed:
@@ -149,6 +166,9 @@ class LockClock(FakeClock):
                 finally:
                     with clock._changed:
                         self.ended = True
+                        for entry in self.joining:
+                            clock._wake(entry)
+                        self.joining.clear()
                         clock._running -= 1
                         clock._changed.notify_all()
 
@@ -163,8 +183,19 @@ class LockClock(FakeClock):
         self.now = target
 
     def advance_to(self, started: float, offset: float) -> None:
-        """Move the time to ``offset`` seconds after ``started``."""
-        self.advance(started + offset - self.now)
+        """Move the time to ``offset`` seconds after ``started``, as :meth:`monotonic` gave it."""
+        self.advance(started + offset - self.monotonic())
+
+    def monotonic(self) -> float:
+        """The clock of the code under test, which counts the time the host was suspended."""
+        return self.now + self._suspended
+
+    def suspend(self, seconds: float) -> None:
+        """
+        Suspend the host for a while: its clock and S3's go on, but no timer runs out and no thread runs. On waking,
+        each sleeping thread still has to sleep what was left of its sleep.
+        """
+        self._suspended += seconds
 
     def pass_time(self, seconds: float) -> None:
         """Let time pass for the calling thread: the test's thread moves the timeline, a background thread waits."""
@@ -405,7 +436,10 @@ class FakeS3:
             return {"ETag": etag, "ResponseMetadata": {"HTTPStatusCode": 200, "HTTPHeaders": {"etag": etag}}}
 
     def skip(self, seconds: float) -> None:
-        """Move S3's clock alone: time that passed while the hosts in the test were suspended and didn't count it."""
+        """
+        Move S3's clock alone: time that passed without the hosts in the test counting it, as for a virtual machine
+        that was frozen from outside. A host that was suspended counts it: see :meth:`LockClock.suspend`.
+        """
         self._ahead += seconds
 
     @staticmethod
