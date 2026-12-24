@@ -20,16 +20,26 @@ counter), so no two versions share an ETag, even where the ETag is the MD5 of th
 **The lease, on both sides.** A lock's age is S3's own: the ``Date`` header of an answer minus its
 ``Last-Modified``, both in whole seconds. So the age can read up to a second more than the time since the write, and
 a taker waits until the age less :data:`_S3_TIME_RESOLUTION` is the lease: by then a whole lease has passed, by S3's
-clock, since S3 took the holder's last write. The holder counts on its monotonic clock, from *before* it sent the
+clock, since S3 took the holder's last write. The holder counts on :class:`HostClock`, from *before* it sent the
 first attempt of that write, which is no later than when S3 took it, and gives the lock up a margin before the lease
 is over: :data:`_MARGIN` seconds, or :data:`_MARGIN_SHARE` of the lease if that is more. The holder therefore takes
 its lock for lost at least that margin before anybody can take it over. The margin is for a holder's clock that runs
 slow and for S3's servers not agreeing on the time.
 
+**The holder's clock** goes on while the host is suspended, which ``time.monotonic()`` doesn't: a holder that slept
+through its lease knows on waking, without S3, that the lock is lost.
+
 **A lost answer.** S3 can take a write whose answer never arrives. The same request is then sent again, by botocore
 or by the renewal thread, and S3 refuses it, because the first one landed. So a refused write is followed by a look:
 if the lock's content is this holder's latest write, the write succeeded. A write whose outcome isn't known keeps its
 content and its start time until it is.
+
+**A call that doesn't end.** botocore's timeouts are for a connection and for each wait for data, not for a call:
+name resolution isn't under them, and a server that answers a byte at a time never trips them. So a renewal runs in
+a thread of its own, and the renewal thread stops waiting for it when its share of the lease is over
+(:data:`_RENEWAL_BUDGET_SHARE`) and tries again. The call that was given up can't be interrupted. If it still
+reaches S3, it is a write on a version that is gone by then, which S3 refuses, or it is the write the next try finds
+there.
 """
 
 from __future__ import annotations
@@ -38,28 +48,30 @@ import json
 import math
 import os
 import socket
+import sys
+import time
 import uuid
 from contextlib import closing
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from logging import getLogger
 from threading import Event, Lock, Thread
-from time import monotonic, sleep
-from typing import Any, Callable, Dict, Optional, Tuple
+from time import sleep
+from typing import Callable, Generic, Optional, Tuple, TypeVar
 
 from boto3 import Session
 from botocore.client import BaseClient
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import ClientError
 
 from infrahouse_core.aws import get_client
 from infrahouse_core.aws.exceptions import IHS3LockLost, IHS3LockTimeout
 
 LOG = getLogger(__name__)
 
-#: The smallest lease, in seconds. With the lock's client (:data:`_CALL_ATTEMPTS` attempts, timeouts of
-#: :data:`_MIN_CALL_TIMEOUT` s) one call can hang for 5 s. A lease of 15 s is renewed after 3.75 s and given up after
-#: 13 s, which leaves time for one renewal that hangs and for the next one.
+#: The smallest lease, in seconds. A renewal gets :data:`_RENEWAL_BUDGET_SHARE` of the lease, which is 1.875 s of
+#: this one: about what one call to S3 takes at worst with the client's smallest timeouts. A lease of 15 s is renewed
+#: after 3.75 s and given up after 13 s, which leaves time for three renewals that get no answer and a fourth.
 MIN_LEASE = 15
 
 # S3's answers that aren't failures. Every other error is raised as it is.
@@ -70,12 +82,13 @@ _PRECONDITION_FAILED = "PreconditionFailed"
 _NO_SUCH_KEY = "NoSuchKey"
 #: 409: another request on the same key was in flight. The request is sent again.
 _CONFLICT = "ConditionalRequestConflict"
-#: The two answers by which S3 refuses a conditional write.
+#: The two answers by which S3 refuses a conditional write. They are spelled out again because
+#: ``tests/aws/test_error_codes.py`` reads the codes a module compares with from literals.
 _REFUSALS = frozenset({"PreconditionFailed", "NoSuchKey"})
 
-#: How many times a request that S3 answers with 409 is sent, and the pause between two of them, in seconds.
+#: Seconds before a request that S3 answered with 409 is sent again, and how many times a release sends its delete.
+_CONFLICT_PAUSE = 0.25
 _CONFLICT_ATTEMPTS = 5
-_CONFLICT_PAUSE = 0.2
 
 #: Seconds between two tries to take a lock that somebody holds.
 _POLL_INTERVAL = 1.0
@@ -84,6 +97,9 @@ _POLL_INTERVAL = 1.0
 _RENEWALS_PER_LEASE = 4
 #: Seconds before a renewal that failed, but wasn't refused, is tried again.
 _RETRY_PAUSE = 1.0
+#: The renewal thread waits for one try at a renewal for this share of the lease, in seconds at most the bound.
+_RENEWAL_BUDGET_SHARE = 0.125
+_MAX_RENEWAL_BUDGET = 10.0
 
 #: The resolution of S3's ``Date`` and ``Last-Modified``, in seconds: an age can read that much more than it is.
 _S3_TIME_RESOLUTION = 1.0
@@ -93,7 +109,7 @@ _MARGIN = 2.0
 _MARGIN_SHARE = 0.05
 
 #: The lock's client: its connect and read timeouts are this share of the lease, within the two bounds, in seconds.
-#: botocore's defaults, 60 s each, would let one hanging call outlast a lease.
+#: botocore's defaults are 60 s each. They limit a wait for the connection and each wait for data, not a call.
 _CALL_TIMEOUT_SHARE = 0.05
 _MIN_CALL_TIMEOUT = 1.0
 _MAX_CALL_TIMEOUT = 5.0
@@ -102,6 +118,82 @@ _CALL_ATTEMPTS = 2
 
 #: A lock is far smaller. No more than this is read of whatever is at the lock's key.
 _MAX_CONTENT = 1024
+
+Result = TypeVar("Result")
+
+
+class HostClock:
+    """
+    The clock a lease is counted on: monotonic, and it goes on while the host is suspended.
+
+    ``time.monotonic()`` stands still while the host sleeps or is hibernated: it is ``CLOCK_MONOTONIC`` on Linux and
+    ``mach_absolute_time()`` on macOS. A holder that slept through its lease would wake up and believe, by that
+    clock, that it still had the lock. Linux's ``CLOCK_BOOTTIME`` and macOS's ``CLOCK_MONOTONIC_RAW`` count the time
+    asleep. No clock of the host's sees a pause that the host itself doesn't, such as a virtual machine that is
+    frozen from outside: then S3's refusal is how the holder learns.
+    """
+
+    @classmethod
+    def seconds(cls) -> float:
+        """Seconds since an arbitrary moment, the time the host was suspended included."""
+        clock_id = cls.clock_id()
+        return time.monotonic() if clock_id is None else time.clock_gettime(clock_id)
+
+    @staticmethod
+    def clock_id() -> Optional[int]:
+        """The platform's clock that counts suspension, for ``time.clock_gettime()``; ``None`` if it isn't known."""
+        if sys.platform.startswith("linux"):
+            return getattr(time, "CLOCK_BOOTTIME", None)
+        if sys.platform == "darwin":
+            return getattr(time, "CLOCK_MONOTONIC_RAW", None)
+        return None
+
+
+#: The lock's clock. The tests put a timeline in its place, as they do with ``sleep``, ``Event`` and ``Thread``.
+monotonic = HostClock.seconds
+
+
+class _Call(Generic[Result]):  # pylint: disable=too-few-public-methods
+    """
+    A call in a thread of its own, so that its caller can stop waiting for it. A call that can't be interrupted, such
+    as one that is stuck resolving a name, is given up, and its result or error is dropped when it comes.
+
+    :param call: What to call.
+    :param name: The name of the thread.
+    """
+
+    def __init__(self, call: Callable[[], Result], name: str) -> None:
+        self._call = call
+        self._result: Optional[Result] = None
+        self._error: Optional[Exception] = None
+        self._thread = Thread(target=self._run, name=name, daemon=True)
+
+    # --- Public methods ---
+
+    def result(self, budget: float) -> Result:
+        """
+        Start the call and wait for it.
+
+        :param budget: How long to wait, in seconds.
+        :return: What the call returned.
+        :raise TimeoutError: If the call hasn't ended in time. It goes on by itself.
+        """
+        self._thread.start()
+        self._thread.join(budget)
+        if self._thread.is_alive():
+            raise TimeoutError(f"no answer within {budget:g} s")
+        if self._error is not None:
+            raise self._error
+        return self._result
+
+    # --- Private methods ---
+
+    def _run(self) -> None:
+        try:
+            self._result = self._call()
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            # Not muted: result() raises it in the thread that waits.
+            self._error = error
 
 
 @dataclass(frozen=True)
@@ -148,7 +240,7 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
     :param role_arn: IAM role to assume for the lock's S3 client. Ignored when ``session`` is given.
     :param session: A boto3 session to make the lock's S3 client from, instead of
         :func:`infrahouse_core.aws.get_client`.
-    :raise ValueError: If ``lease`` is too small to be renewed safely.
+    :raise ValueError: If ``lease`` is too small to be renewed safely, or isn't a finite number.
     """
 
     def __init__(  # pylint: disable=too-many-arguments
@@ -161,8 +253,8 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         role_arn: Optional[str] = None,
         session: Optional[Session] = None,
     ) -> None:
-        if lease < MIN_LEASE:
-            raise ValueError(f"lease must be at least {MIN_LEASE} seconds to be renewed safely: {lease}")
+        if isinstance(lease, bool) or not math.isfinite(lease) or lease < MIN_LEASE:
+            raise ValueError(f"lease must be a number of seconds, at least {MIN_LEASE} to be renewed safely: {lease}")
         self._bucket_name = bucket_name
         self._key = key
         self._lease = lease
@@ -198,7 +290,8 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
     def lost(self) -> bool:
         """
         Whether the holder lost the lock: S3 refused a renewal, or no write of the lock has succeeded for a lease,
-        less the margin, by this host's monotonic clock. It makes no call to S3. Once lost, the lock stays lost.
+        less the margin, by this host's clock, which also counts the time the host was suspended
+        (:class:`HostClock`). It makes no call to S3. Once lost, the lock stays lost.
 
         ``False`` doesn't make the next step safe: the lock can be lost right after the answer. Work that must not
         be done twice needs a condition of its own, such as an upload with ``If-None-Match``.
@@ -211,19 +304,20 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         """
         Take the lock and start renewing it.
 
-        :param timeout: How long to try, in seconds. ``0`` tries once and doesn't wait.
+        :param timeout: How long to try, in seconds. ``0`` tries once and doesn't wait. No try starts after the
+            timeout, also when a sleep between two tries returns late.
         :raise IHS3LockTimeout: If the lock was another holder's for the whole timeout.
         :raise IHS3LockLost: If taking the lock took the whole lease. The lock is deleted again.
-        :raise ValueError: If ``timeout`` is negative.
+        :raise ValueError: If ``timeout`` is negative or not a number.
         :raise RuntimeError: If this object had the lock before.
         :raise ClientError: For every answer of S3's that isn't about the lock, e.g. a missing permission, and at
-            once. Also S3's 409, when it still answers so at the end of the timeout.
+            once. Also S3's 409, when it is the answer to the last try the timeout allows.
         :raise BotoCoreError: If S3 can't be reached.
 
         An error that is raised after S3 took the caller's write leaves that lock to its lease.
         """
-        if timeout < 0:
-            raise ValueError(f"timeout must not be negative: {timeout}")
+        if math.isnan(timeout) or timeout < 0:
+            raise ValueError(f"timeout must be a number of seconds, 0 or more: {timeout}")
         if self._etag is not None:
             raise RuntimeError(f"This S3Lock had the lock {self} before: make a new one to take it again")
         deadline = monotonic() + timeout
@@ -235,18 +329,15 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
                 code = error.response["Error"]["Code"]
                 if code != _CONFLICT:
                     raise
-                # Others are writing the key right now: that is a reason to try again, as a busy lock is.
+                # Another request on the key was in flight. That isn't a holder, and it is a reason to try again.
                 how, seen, conflict = None, None, error
             if how is not None:
                 break
-            left = deadline - monotonic()
-            if left <= 0:
+            if not self._waited_for_next_try(deadline, conflict):
                 if conflict is not None:
                     raise conflict
                 held_by = "it was released while this try was under way" if seen is None else f"held by {seen.holder}"
                 raise IHS3LockTimeout(f"Failed to take the lock {self} in {timeout:g} seconds: {held_by}")
-            LOG.debug("The lock %s is busy, waiting: %s", self, "just released" if seen is None else seen.holder)
-            sleep(min(_POLL_INTERVAL, left))
         if self.lost:
             # The calls took the whole lease: somebody may be taking the lock over already.
             self.release(quiet=True)
@@ -286,11 +377,12 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         A lock that is lost is not an error here: :meth:`check` says so afterwards. Without a lock to release, it
         does nothing: before :meth:`acquire`, or a second time.
 
-        :param quiet: Log an error of the delete instead of raising it, for a caller that is already raising
-            another. The lease then ends the lock.
-        :raise ClientError: If S3 refuses the delete for a reason that isn't about the lock, unless ``quiet`` or the
-            lock is lost.
+        :param quiet: Log an error of the release instead of raising it, whatever it is, for a caller that is
+            already raising another. The lease then ends the lock.
+        :raise ClientError: If S3 refuses the look or the delete for a reason that isn't about the lock, unless
+            ``quiet`` or the lock is lost.
         :raise BotoCoreError: If S3 can't be reached, unless ``quiet`` or the lock is lost.
+        :raise Exception: Whatever else the release fails with, as it is, unless ``quiet`` or the lock is lost.
         """
         self._lost_by_now()
         with self._state:
@@ -302,12 +394,14 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
             self._thread.join()
         try:
             not_this_holders = self._delete()
-        except (ClientError, BotoCoreError) as error:
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            # Any error, not only S3's and botocore's: credentials that can't be refreshed raise a RuntimeError. It
+            # must not replace the exception of the block, or hide that the lock was lost. Otherwise it is raised.
             with self._state:
                 lost = self._lost is not None
             if not (quiet or lost):
                 raise
-            LOG.warning("Couldn't delete the lock %s, its lease will end it: %s", self, error)
+            LOG.warning("Couldn't delete the lock %s, its lease will end it: %r", self, error)
             return
         if not_this_holders is None:
             LOG.info("Released the lock %s", self)
@@ -344,6 +438,11 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         """The holder, for the log."""
         return f"{self._host}, PID {self._pid}, holder {self._holder}"
 
+    @property
+    def _renewal_budget(self) -> float:
+        """How long the renewal thread waits for one try at a renewal, in seconds."""
+        return min(_MAX_RENEWAL_BUDGET, self._lease * _RENEWAL_BUDGET_SHARE)
+
     # --- Private methods ---
 
     def _begin_write(self) -> None:
@@ -379,6 +478,7 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         """
         seen_own = False
         refused: Optional[str] = None
+        conflicts = 0
         while True:
             seen = self._look()
             if seen is None:
@@ -387,15 +487,19 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
                 return f"it was another holder's, {seen.holder}"
             seen_own = True
             try:
-                self._send(self._client.delete_object, IfMatch=seen.etag)
+                self._client.delete_object(Bucket=self._bucket_name, Key=self._key, IfMatch=seen.etag)
                 return None
             except ClientError as error:
                 code = error.response["Error"]["Code"]
                 if code == _NO_SUCH_KEY:
                     return None
+                if code == _CONFLICT and conflicts < _CONFLICT_ATTEMPTS - 1:
+                    conflicts += 1
+                    sleep(_CONFLICT_PAUSE)
+                    continue
                 if code != _PRECONDITION_FAILED or seen.etag == refused:
-                    # The second 412 for one version: S3 refuses the version it shows, which says nothing about
-                    # the lock.
+                    # Also the second 412 for one version: S3 refuses the version it shows, which says nothing
+                    # about the lock.
                     raise
             refused = seen.etag
 
@@ -414,17 +518,19 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
                 break
             try:
                 self._renew()
-            except (ClientError, BotoCoreError) as error:
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                # Any error, not only S3's and botocore's: a renewal that fails for any reason but a refusal is
+                # tried again, e.g. after credentials that couldn't be refreshed. It isn't muted: it is logged, and
+                # it is the cause of the loss if the lease runs out. No try is started once the lock is lost.
                 with self._state:
                     self._cause = error
-                LOG.warning("Couldn't renew the lock %s, trying again in %g s: %s", self, _RETRY_PAUSE, error)
                 wait = _RETRY_PAUSE
+                if isinstance(error, ClientError):
+                    code = error.response["Error"]["Code"]
+                    if code == _CONFLICT:
+                        wait = _CONFLICT_PAUSE
+                LOG.warning("Couldn't renew the lock %s, trying again in %g s: %r", self, wait, error)
                 continue
-            except Exception as error:
-                # Not S3's answer and not botocore's failure: nothing renews the lock from here on. The holder
-                # learns it now, with the reason, and the thread ends with the error.
-                self._lose(f"its renewal thread ended with {error!r}", error)
-                raise
             if self.lost:
                 break
             wait = self._renewal_due_in()
@@ -470,15 +576,16 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
             )
         return lost or late
 
-    def _put(self, **condition: str) -> Optional[str]:
+    def _put(self, content: bytes, **condition: str) -> Optional[str]:
         """
-        Send the write in progress under a condition.
+        Send a write under a condition.
 
+        :param content: The write's content.
         :return: The ETag S3 gave it, or ``None`` when S3 refused it: another version is there (412), or none (404).
         """
         try:
-            answer = self._send(
-                self._client.put_object, Body=self._content, ContentType="application/json", **condition
+            answer = self._client.put_object(
+                Bucket=self._bucket_name, Key=self._key, Body=content, ContentType="application/json", **condition
             )
         except ClientError as error:
             code = error.response["Error"]["Code"]
@@ -491,10 +598,18 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         """
         Write the lock again, on the holder's own last version. A write whose outcome isn't known yet is sent again
         as it was, so that S3's refusal of it can be told from a lost answer.
+
+        The write is a call in a thread of its own, and only the renewal's share of the lease is spent waiting for
+        it.
+
+        :raise TimeoutError: If the write got no answer in that time. It is given up, and the next try sends it
+            again.
         """
         if self._settled:
             self._begin_write()
-        etag, seen = self._write(IfMatch=self._etag)
+        content, last_etag = self._content, self._etag
+        call = _Call(lambda: self._write(content, IfMatch=last_etag), f"s3-lock-call:{self._key}")
+        etag, seen = call.result(self._renewal_budget)
         self._settled = True
         if etag is None:
             whose = "the lock is gone" if seen is None else f"it is another holder's now, {seen.holder}"
@@ -513,19 +628,6 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         """
         return max(0.0, self._sent + self._lease / _RENEWALS_PER_LEASE - monotonic())
 
-    def _send(self, call: Callable[..., Dict[str, Any]], **arguments: Any) -> Dict[str, Any]:
-        """Make a call on the lock's key. While S3 answers 409, another request was in flight: send it again."""
-        attempts = 0
-        while True:
-            attempts += 1
-            try:
-                return call(Bucket=self._bucket_name, Key=self._key, **arguments)
-            except ClientError as error:
-                code = error.response["Error"]["Code"]
-                if code != _CONFLICT or attempts == _CONFLICT_ATTEMPTS:
-                    raise
-            sleep(_CONFLICT_PAUSE)
-
     def _take(self) -> Tuple[Optional[str], Optional[_Version]]:
         """
         Try once to take the lock: create it, or replace the version that expired.
@@ -534,12 +636,12 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
             version that holds it (``None`` when it was released between the write and the look).
         """
         self._begin_write()
-        etag, seen = self._write(IfNoneMatch="*")
+        etag, seen = self._write(self._content, IfNoneMatch="*")
         how = "free"
         if etag is None and seen is not None and self._expired(seen):
             expired = seen
             self._begin_write()
-            etag, seen = self._write(IfMatch=expired.etag)
+            etag, seen = self._write(self._content, IfMatch=expired.etag)
             how = "expired"
             if etag is not None:
                 seen = expired
@@ -551,18 +653,34 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
             self._expires = self._sent + self._lease - self._margin
         return how, seen
 
-    def _write(self, **condition: str) -> Tuple[Optional[str], Optional[_Version]]:
+    def _waited_for_next_try(self, deadline: float, conflict: Optional[ClientError]) -> bool:
         """
-        Send the write in progress under a condition, and find out whether it is the lock's content now.
+        Sleep until the next try at the lock: the poll interval for a busy lock, or the short pause after a 409.
 
+        :param deadline: When the caller's timeout is over, on the lock's clock.
+        :param conflict: S3's 409, when that ended the last try.
+        :return: ``False`` when no further try may start: the timeout is over, or was over when the sleep returned.
+        """
+        left = deadline - monotonic()
+        if left <= 0:
+            return False
+        sleep(min(_POLL_INTERVAL if conflict is None else _CONFLICT_PAUSE, left))
+        return monotonic() <= deadline
+
+    def _write(self, content: bytes, **condition: str) -> Tuple[Optional[str], Optional[_Version]]:
+        """
+        Send a write under a condition, and find out whether it is the lock's content now. It reads and changes
+        nothing of the lock's state, so a call of it that was given up does no harm when it ends.
+
+        :param content: The write's content.
         :return: The write's ETag, when S3 took it or had taken it already (a lost answer). Otherwise ``None`` and
             what a look found in its place, ``None`` for no lock.
         """
-        etag = self._put(**condition)
+        etag = self._put(content, **condition)
         if etag is not None:
             return etag, None
         seen = self._look()
-        if seen is not None and seen.content == self._content:
+        if seen is not None and seen.content == content:
             LOG.debug("S3 refused a write of the lock %s that it had taken already", self)
             return seen.etag, None
         return None, seen

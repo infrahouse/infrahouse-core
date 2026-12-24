@@ -153,13 +153,27 @@ def test_release_deletes_the_last_version_when_a_renewal_never_arrived(clock, s3
 
 
 def test_conflict_when_taking_is_tried_again(clock, s3, bucket_of):
-    """A 409 for the create, then success: the lock is taken, even with timeout=0."""
+    """A 409 for the create, then success: the caller tries again a quarter of a second later and has the lock."""
     holder = s3.client()
     holder.faults = [Fault("put_object", lands=False, answer=Errors.conflict("put_object"))]
-    with bucket_of(holder).lock(KEY, timeout=0, lease=LEASE) as held:
+    with bucket_of(holder).lock(KEY, timeout=30, lease=LEASE) as held:
         assert not held.lost
         assert len(holder.made("put_object")) == 2
-        assert clock.sleeps == [0.2]
+        assert clock.sleeps == [0.25]
+    assert s3.content(KEY) is None
+
+
+def test_conflict_when_taking_over_is_tried_again(clock, s3, bucket_of):
+    """A 409 for the write that replaces an expired lock: the next try starts over, and takes the lock over."""
+    stale = s3.leave_a_lock(KEY)
+    clock.advance(LEASE + 1)
+    holder = s3.client()
+    holder.faults = [Fault("put_object"), Fault("put_object", lands=False, answer=Errors.conflict("put_object"))]
+    with bucket_of(holder).lock(KEY, timeout=30, lease=LEASE) as held:
+        assert not held.lost
+        assert [call.arguments.get("IfMatch") for call in holder.made("put_object")] == [None, stale, None, stale]
+        assert clock.sleeps == [0.25]
+        assert json.loads(s3.content(KEY))["write"] == 4
     assert s3.content(KEY) is None
 
 
@@ -172,38 +186,79 @@ def test_conflict_when_renewing_and_releasing_is_tried_again(clock, s3, bucket_o
         clock.advance(LEASE)
         assert not held.lost
         # The renewal of 3.75 s was sent again after the pause. The next is due 3.75 s after it was first sent.
-        sent_at = [round(call.at - started, 2) for call in holder.made("put_object")]
-        assert sent_at == [0, 3.75, 3.95, 7.5, 11.25, 15]
+        assert [call.at - started for call in holder.made("put_object")] == [0, 3.75, 4, 7.5, 11.25, 15]
         assert holder.made("put_object")[1].arguments == holder.made("put_object")[2].arguments
         assert len(s3.written) == 5
         holder.faults = [Fault("delete_object", lands=False, answer=Errors.conflict("delete_object"))]
-    assert len(holder.made("delete_object")) == 2
+    assert len(holder.made("delete_object")) == 2 and clock.sleeps == [0.25]
+    assert s3.content(KEY) is None
+
+
+def test_conflict_at_the_release_that_does_not_end_is_raised_as_it_is(clock, s3, bucket_of):
+    """Five 409s in a row for the delete: the fifth is raised, and the lock is left to its lease."""
+    holder = s3.client()
+    conflicts = [Errors.conflict("delete_object") for _ in range(5)]
+    with pytest.raises(ClientError) as failure:
+        with bucket_of(holder).lock(KEY, lease=LEASE):
+            holder.faults = [Fault("delete_object", lands=False, answer=conflict) for conflict in conflicts]
+    assert failure.value is conflicts[4]
+    assert len(holder.made("delete_object")) == 5 and clock.sleeps == [0.25] * 4
+    assert s3.content(KEY) is not None
+
+
+def test_no_renewal_is_sent_after_the_lock_is_lost(clock, s3, bucket_of):
+    """
+    S3 is back at 12.5 s and answers every renewal with 409. The try of 12.75 s is followed by one at 13 s, when the
+    lock is lost: that one, and every later one, isn't sent.
+    """
+    holder = s3.client()
+    started = clock.monotonic()
+    with pytest.raises(IHS3LockLost) as failure:
+        with bucket_of(holder).lock(KEY, lease=LEASE) as held:
+            holder.down = Errors.unreachable
+            clock.advance_to(started, 12.5)
+            holder.down = lambda: Errors.conflict("put_object")
+            clock.advance_to(started, GIVEN_UP_AFTER)
+            assert held.lost
+            clock.advance(LEASE)
+            assert holder.made("put_object")[-1].at == started + 12.75
+            holder.down = None
+    assert failure.value.__cause__.response["Error"]["Code"] == "ConditionalRequestConflict"
     assert s3.content(KEY) is None
 
 
 def test_conflict_that_ends_within_the_timeout_is_waited_out(clock, s3, bucket_of):
-    """Five 409s in a row end one try. A caller with time left tries again a second later, and gets the lock."""
+    """S3 answers 409 five times in a row. A caller with time left goes on trying, and gets the lock."""
     holder = s3.client()
     holder.faults = [Fault("put_object", lands=False, answer=Errors.conflict("put_object")) for _ in range(5)]
     with bucket_of(holder).lock(KEY, timeout=30, lease=LEASE) as held:
         assert not held.lost
         assert len(holder.made("put_object")) == 6
-        assert clock.sleeps == [0.2] * 4 + [1]
+        assert clock.sleeps == [0.25] * 5
     assert s3.content(KEY) is None
 
 
-@pytest.mark.parametrize("timeout, tries", [(0, 1), (2, 2)])
-def test_conflict_that_outlasts_the_timeout_is_raised_as_it_is(clock, s3, bucket_of, timeout, tries):
-    """409s to the end of the timeout are S3's error, not a busy lock: nobody is known to hold it."""
+@pytest.mark.parametrize(
+    "timeout, sleeps",
+    [(0, []), (0.125, [0.125]), (1, [0.25, 0.25, 0.25, 0.25])],
+    ids=["no waiting", "less than a pause", "four pauses"],
+)
+def test_conflict_that_outlasts_the_timeout_is_raised_as_it_is(clock, s3, bucket_of, timeout, sleeps):
+    """
+    409s to the end of the timeout are S3's error, not a busy lock: nobody is known to hold it. A caller with
+    ``timeout=0`` doesn't sleep at all, and no pause is longer than the time that is left.
+    """
     holder = s3.client()
     conflict = Errors.conflict("put_object")
     holder.down = lambda: conflict
+    started = clock.monotonic()
     with pytest.raises(ClientError) as failure:
         with bucket_of(holder).lock(KEY, timeout=timeout, lease=LEASE):
             pytest.fail("the block must not run")
     assert failure.value is conflict
     assert not isinstance(failure.value, IHS3LockTimeout)
-    assert len(holder.calls) == 5 * tries
+    assert clock.sleeps == sleeps and len(holder.calls) == len(sleeps) + 1
+    assert holder.calls[-1].at == started + timeout
 
 
 # --- Everything else is raised as it is: a missing permission never looks like a busy lock. ---
@@ -281,6 +336,59 @@ def test_missing_bucket_at_the_release_is_not_a_released_lock(s3, bucket_of, ope
         with bucket_of(holder).lock(KEY, lease=LEASE):
             holder.faults = [Fault(operation, lands=False, answer=refusal)]
     assert failure.value is refusal
+
+
+@pytest.mark.parametrize("operation", ["get_object", "delete_object"])
+def test_exception_of_the_block_is_not_replaced_by_any_failure_of_the_release(clock, s3, bucket_of, operation, caplog):
+    """
+    The block raises, and then the release fails with an error that is neither S3's answer nor botocore's own, as
+    when botocore can't refresh the credentials: the block's exception goes through, the other is logged, and the
+    renewal thread has ended.
+    """
+    holder = s3.client()
+    build_failed = ValueError("the build failed")
+    caplog.set_level(logging.WARNING, logger="infrahouse_core.aws.s3_lock")
+    with pytest.raises(ValueError) as failure:
+        with bucket_of(holder).lock(KEY, lease=LEASE):
+            clock.advance(LEASE)
+            holder.faults = [Fault(operation, lands=False, answer=RuntimeError("the credentials are still expired"))]
+            raise build_failed
+    assert failure.value is build_failed and failure.value.__context__ is None
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Couldn't delete the lock s3://{BUCKET}/{KEY}, its lease will end it:"
+        " RuntimeError('the credentials are still expired')"
+    ]
+    assert all(thread.ended for thread in clock.threads)
+    written = len(s3.written)
+    clock.advance(5 * LEASE)
+    assert len(s3.written) == written and s3.content(KEY) is not None
+
+
+@pytest.mark.parametrize("operation", ["get_object", "delete_object"])
+def test_any_failure_of_the_release_is_raised_as_it_is_when_the_block_ended_well(clock, s3, bucket_of, operation):
+    """The block ends normally, with the lock, and the release fails in that unusual way: the error is raised."""
+    holder = s3.client()
+    expired = RuntimeError("the credentials are still expired")
+    with pytest.raises(RuntimeError) as failure:
+        with bucket_of(holder).lock(KEY, lease=LEASE):
+            clock.advance(LEASE)
+            holder.faults = [Fault(operation, lands=False, answer=expired)]
+    assert failure.value is expired
+    assert all(thread.ended for thread in clock.threads)
+    written = len(s3.written)
+    clock.advance(5 * LEASE)
+    assert len(s3.written) == written
+
+
+def test_any_failure_of_the_release_is_logged_when_the_lock_was_lost(clock, s3, bucket_of):
+    """The lock was lost and the release fails in that unusual way: the block's end still raises IHS3LockLost."""
+    holder = s3.client()
+    with pytest.raises(IHS3LockLost):
+        with bucket_of(holder).lock(KEY, lease=LEASE):
+            holder.down = Errors.unreachable
+            clock.advance(LEASE)
+            holder.down = lambda: RuntimeError("the credentials are still expired")
+    assert all(thread.ended for thread in clock.threads)
 
 
 def test_403_for_the_renewals_loses_the_lock_and_is_its_cause(clock, s3, bucket_of, caplog):

@@ -86,7 +86,8 @@ class S3Bucket(AWSResource):
         caller takes it over. The end of the block deletes the lock, whether the block raised or not.
 
         A holder that can't renew its lock loses it: S3 refuses a renewal, because another caller took the lock
-        over or the lock is gone, or no write succeeds for a lease, e.g. because S3 can't be reached. ``lock.lost``
+        over or the lock is gone, or no write succeeds for a lease, e.g. because S3 can't be reached or the host
+        was suspended: the lease is counted on a clock that goes on while the host sleeps. ``lock.lost``
         says so without a call to S3, and ``lock.check()`` raises :class:`IHS3LockLost`. A block that ends normally
         after the lock was lost raises it too, at its end; an exception of the block itself is never replaced. The
         release looks at the lock before it deletes it: a lock that is gone or another holder's by then was lost.
@@ -102,7 +103,8 @@ class S3Bucket(AWSResource):
 
         :param key: The lock's whole key in the bucket, e.g. ``locks/my-resource``. The key is the lock's alone: an
             object there that wasn't written for a lease is taken for an expired lock and replaced.
-        :param timeout: How long to try to take the lock, in seconds. ``0`` tries once and doesn't wait.
+        :param timeout: How long to try to take the lock, in seconds. ``0`` tries once and doesn't wait. No try
+            starts after the timeout.
         :param lease: How long the lock outlives a holder that died, in seconds, at least
             :data:`infrahouse_core.aws.s3_lock.MIN_LEASE`. The block may run for longer than the lease: the lock is
             renewed for as long as the block runs and the client's credentials last. With ``role_arn`` that is the
@@ -113,7 +115,8 @@ class S3Bucket(AWSResource):
         :raises IHS3LockTimeout: If the lock was another holder's for the whole timeout.
         :raises IHS3LockLost: At the end of a block that ended normally, if the lock was lost meanwhile. Before the
             block, if taking the lock took the whole lease.
-        :raises ValueError: If ``lease`` is too small to be renewed safely, or ``timeout`` is negative.
+        :raises ValueError: If ``lease`` is too small to be renewed safely or isn't a finite number, or
+            ``timeout`` is negative or not a number.
         :raises ClientError: For every answer of S3's that isn't about the lock, e.g. 403.
         :raises BotoCoreError: If S3 can't be reached while the lock is taken or released.
 

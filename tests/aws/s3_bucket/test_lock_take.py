@@ -50,11 +50,14 @@ def test_takes_a_free_lock_and_releases_it(clock, s3, bucket_of, monkeypatch):
     lock.check()
 
 
-@pytest.mark.parametrize("lease", [MIN_LEASE - 0.1, 1, 0, -60])
-def test_lease_too_small_to_renew_is_refused(s3, bucket_of, lease):
-    """A lease under MIN_LEASE is a ValueError, before any call to S3."""
+@pytest.mark.parametrize("lease", [MIN_LEASE - 0.1, 1, 0, -60, float("inf"), float("nan"), True])
+def test_lease_that_cannot_be_renewed_safely_is_refused(s3, bucket_of, lease):
+    """
+    A lease under MIN_LEASE is a ValueError, before any call to S3. So is one that isn't a finite number: with
+    infinity or NaN the holder would never give the lock up, while a taker would read no lease in it.
+    """
     holder = s3.client()
-    with pytest.raises(ValueError, match=f"lease must be at least {MIN_LEASE} seconds"):
+    with pytest.raises(ValueError, match=f"lease must be a number of seconds, at least {MIN_LEASE}"):
         with bucket_of(holder).lock(KEY, lease=lease):
             pytest.fail("the block must not run")
     assert holder.calls == []
@@ -66,13 +69,25 @@ def test_smallest_lease_is_accepted(s3, bucket_of):
         assert not lock.lost
 
 
-def test_negative_timeout_is_refused(s3, bucket_of):
-    """A negative timeout is a ValueError, before any call to S3."""
+@pytest.mark.parametrize("timeout", [-1, -0.001, float("nan")])
+def test_timeout_that_is_negative_or_not_a_number_is_refused(s3, bucket_of, timeout):
+    """A negative timeout, or NaN, with which no deadline would ever pass, is a ValueError before any call to S3."""
     holder = s3.client()
-    with pytest.raises(ValueError, match="timeout must not be negative"):
-        with bucket_of(holder).lock(KEY, timeout=-1):
+    with pytest.raises(ValueError, match="timeout must be a number of seconds, 0 or more"):
+        with bucket_of(holder).lock(KEY, timeout=timeout):
             pytest.fail("the block must not run")
     assert holder.calls == []
+
+
+def test_timeout_without_an_end_waits_until_the_lock_is_free(clock, s3, bucket_of):
+    """``timeout=float("inf")`` is a caller that waits for as long as it takes."""
+    taker = s3.client()
+    holding = ExitStack()
+    holding.enter_context(bucket_of(s3.client()).lock(KEY, lease=LEASE))
+    taker.faults = [Fault("put_object") for _ in range(99)] + [Fault("put_object", then=holding.close)]
+    with bucket_of(taker).lock(KEY, timeout=float("inf"), lease=LEASE) as taken:
+        assert clock.sleeps == [1] * 100
+        assert not taken.lost
 
 
 def test_timeout_zero_tries_once_and_does_not_wait(clock, s3, bucket_of):
@@ -105,6 +120,27 @@ def test_timeout_runs_out_with_a_named_error(clock, s3, bucket_of):
     assert not isinstance(failure.value, (IHS3LockLost, OSError))
     assert f"s3://{BUCKET}/{KEY}" in str(failure.value) and "4.5 seconds" in str(failure.value)
     assert holder_id in str(failure.value)
+
+
+def test_no_try_starts_after_the_timeout_when_a_sleep_returns_late(clock, s3, bucket_of, monkeypatch):
+    """
+    A caller with a timeout of 5 s whose sleeps of 1 s take 4 s: it tries at 0 s and at 4 s. Its second sleep
+    returns at 8 s, after the timeout, and though the lock is free by then, it doesn't try again.
+    """
+    monkeypatch.setattr("infrahouse_core.aws.s3_lock.sleep", lambda seconds: clock.sleep(seconds + 3))
+    taker = s3.client()
+    holding = ExitStack()
+    holding.enter_context(bucket_of(s3.client()).lock(KEY, lease=LEASE))
+    started = clock.monotonic()
+    # The holder releases the lock right after the taker's second look.
+    taker.faults = [Fault("get_object"), Fault("get_object", then=holding.close)]
+
+    with pytest.raises(IHS3LockTimeout):
+        with bucket_of(taker).lock(KEY, timeout=5, lease=LEASE):
+            pytest.fail("a try after the timeout took the lock")
+    assert [call.at - started for call in taker.made("put_object")] == [0, 4]
+    assert clock.monotonic() == started + 8
+    assert s3.content(KEY) is None
 
 
 def test_lock_released_while_a_caller_waits_is_taken(clock, s3, bucket_of):
@@ -368,16 +404,17 @@ def test_role_arn_and_region_hold_for_the_lock(s3, monkeypatch):
 
 
 @pytest.mark.parametrize("lease, call_timeout", [(15, 1), (20, 1), (60, 3), (100, 5), (3600, 5)])
-def test_one_hanging_call_cannot_outlast_the_lease(s3, lease, call_timeout):
-    """The lock's client has timeouts that follow the lease, and one retry: a call hangs for a third of it at most."""
+def test_locks_client_has_timeouts_that_follow_the_lease(s3, lease, call_timeout):
+    """
+    The lock's client waits for a connection, and for data, a twentieth of the lease, between 1 s and 5 s, not
+    botocore's 60 s, and sends a request twice at most. That doesn't bound a call: the renewal's own budget does.
+    """
     session = FakeSession(s3.client())
     with S3Bucket(BUCKET, session=session).lock(KEY, lease=lease):
         pass
     config = session.asked[0]["config"]
     assert config.connect_timeout == call_timeout and config.read_timeout == call_timeout
     assert config.retries == {"total_max_attempts": 2, "mode": "standard"}
-    longest_call = 2 * (config.connect_timeout + config.read_timeout) + 1
-    assert longest_call <= lease / 3
 
 
 def test_log_says_who_took_the_lock_how_and_that_it_was_released(clock, s3, bucket_of, monkeypatch, caplog):
