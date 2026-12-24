@@ -40,10 +40,11 @@ The S3 lock
 
 ``key`` is the lock's whole key in the bucket, and the key is the lock's alone: an object there that wasn't written
 for a lease is taken for an expired lock and replaced. ``timeout`` is how long to try; ``0`` tries once and doesn't
-wait. ``lease`` is how long the lock outlives a holder that died, at least 15 seconds
-(:data:`~infrahouse_core.aws.s3_lock.MIN_LEASE`); a smaller one is a ``ValueError``. Callers of one lock may use
-different leases: a caller that finds the lock held judges it by its holder's lease, which is in the lock, or by its
-own if that is longer. The bucket's ``region``, ``role_arn`` and ``session`` hold for the lock too.
+wait, and no try starts after the timeout. ``lease`` is how long the lock outlives a holder that died, at least 15
+seconds (:data:`~infrahouse_core.aws.s3_lock.MIN_LEASE`); a smaller one, or one that isn't a finite number, is a
+``ValueError``. Callers of one lock may use different leases: a caller that finds the lock held judges it by its
+holder's lease, which is in the lock, or by its own if that is longer. The bucket's ``region``, ``role_arn`` and
+``session`` hold for the lock too.
 
 The lock is renewed for as long as the block runs and the client's credentials last. With ``role_arn`` that is the
 assumed role's session, an hour unless the role says otherwise: for longer work, pass a ``session`` whose
@@ -68,9 +69,13 @@ The lock is one object, and S3's conditional requests hold it, as they hold Terr
 
 The lock's age is S3's own: the ``Date`` header of an answer minus its ``Last-Modified``. No host's clock is in it.
 Both have a resolution of one second, so a caller takes a lock over only once its age reads a second more than the
-lease. The holder counts on its monotonic clock, from before it sent its last successful write, and takes the lock
-for lost two seconds before the lease is over, or 5% of the lease if that is more. So the holder gives the lock up
-before anybody else can have it.
+lease. The holder counts on its host's clock, from before it sent its last successful write, and takes the lock for
+lost two seconds before the lease is over, or 5% of the lease if that is more. So the holder gives the lock up before
+anybody else can have it.
+
+The holder's clock (:class:`~infrahouse_core.aws.s3_lock.HostClock`) goes on while the host is suspended, which
+``time.monotonic()`` doesn't: ``CLOCK_BOOTTIME`` on Linux and ``CLOCK_MONOTONIC_RAW`` on macOS. A holder whose host
+slept or was hibernated through the lease knows on waking, without S3, that it lost the lock.
 
 Losing the lock
 ---------------
@@ -86,9 +91,10 @@ believe it was alone. An exception of the block itself is never replaced.
     must not be done twice also needs a condition of its own, such as an upload with ``If-None-Match``, which S3
     refuses when another holder published first.
 
-    A host that is suspended doesn't count the pause on its monotonic clock. When it wakes, ``lost`` can be ``False``
-    although another holder has the lock, until S3 refuses the next renewal, a quarter of a lease later at most, or
-    until the block ends and its release finds the lock gone or another holder's.
+    No clock of a host sees a pause that the host itself doesn't see, such as a virtual machine that is frozen from
+    outside with its clock. After one, ``lost`` can be ``False`` although another holder has the lock, until S3
+    refuses the next renewal, a quarter of a lease later at most, or until the block ends and its release finds the
+    lock gone or another holder's.
 
 Errors
 ------
@@ -99,15 +105,24 @@ Errors
 * Everything else is botocore's own error, raised as it is and at once: S3's 403 for a missing permission, its 404 for
   a missing bucket, or a connection error. They never look like a busy lock, so no caller waits for a lock that it
   could never take. An error that is raised after S3 took the caller's write leaves that lock to its lease.
-* S3 answers 409 when another request on the same key was in flight. The request is sent again, and a caller that
-  waits for the lock goes on trying; a 409 that lasts to the end of the timeout is raised as it is.
+* S3 answers 409 when another request on the same key was in flight. It isn't a holder: a caller that waits for
+  the lock tries again a quarter of a second later, if its timeout leaves that time, and a 409 for the last try the
+  timeout allows is raised as it is. With ``timeout=0`` that is the first.
 
 Both lock errors are under :class:`~infrahouse_core.aws.exceptions.IHS3Exception`.
 
 The renewal thread can't raise to the caller. A renewal that fails for any reason but a refusal is logged and tried
-again a second later. The lock's S3 client has its own timeouts, a twentieth of the lease and between one and five
-seconds, and sends a request twice at most, so one hanging call doesn't use up the lease. An error that isn't S3's or
-botocore's ends the thread: the lock is lost at once, with that error as the cause.
+again a second later, whatever the error is, until the lock is lost; none is sent after that.
+
+One hanging call doesn't use up the lease. The lock's S3 client has its own timeouts, a twentieth of the lease and
+between one and five seconds, but botocore's timeouts are for a connection and for each wait for data, not for a
+call: name resolution isn't under them. So each renewal is a call in a thread of its own, and the renewal thread
+waits for it for an eighth of the lease, ten seconds at most, then gives it up and tries again. A call that was given
+up can't be interrupted. It may still be out when the block ends, and the release doesn't wait for it: if it reaches
+S3 after all, it is a write on a version that is gone, and S3 refuses it.
+
+An error of the release never replaces the exception of the block: it is logged. After a block that ended normally
+with the lock, it is raised as it is.
 
 Permissions
 -----------
