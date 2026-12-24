@@ -60,7 +60,9 @@ The lock is one object, and S3's conditional requests hold it, as they hold Terr
 * **Renew.** A background thread writes the lock again four times in a lease, with ``If-Match`` on its own last
   version.
 * **Lose.** The holder has lost the lock when S3 refuses a renewal, because the lock is another holder's or is gone,
-  or when no write has succeeded for a lease, e.g. because S3 can't be reached.
+  or when no write has succeeded for a lease, e.g. because S3 can't be reached. S3's 404 for a renewal says that
+  the lock is gone, and loses it with that answer. Its 412 can also mean that S3 had taken this very renewal and
+  the answer was lost, so a look follows it.
 * **Take over.** A lock that wasn't written for a whole lease is replaced, with ``If-Match`` on the version whose age
   was read: only one of many callers gets it, and none does if the holder renewed meanwhile.
 * **Release.** At the end of the block, whether it raised or not: a look, then ``DeleteObject`` with ``If-Match``.
@@ -124,8 +126,9 @@ version that a later write replaced, and S3 refuses it, or it is the write that 
 The release waits for every call that was given up, before it looks at the lock and deletes it. A release can fail,
 and then the lock stays as it is, with the version such a call is conditional on: the call would write the lock again
 after the block. So the end of the block can take as long as botocore takes to end those calls. Nothing writes the
-lock after it, and no thread is left, whether the release worked or not. A release that had to wait past the lease
-may find the lock gone or another holder's: that isn't a loss, since the block had the lock to its end.
+lock after it, and no thread is left, whether the release worked or not. A release that had to wait, or whose delete
+was slow, may look at the lock after the lease and find it gone or another holder's: that isn't a loss, since the
+block had the lock to its end. Each look of the release is judged by its own time.
 
 An error of the release never replaces the exception of the block: it is logged. After a block that ended normally
 with the lock, it is raised as it is.
