@@ -10,17 +10,13 @@ from tests.aws.s3_bucket.fake_s3 import BUCKET, FakeS3
 KEY = "locks/my-resource"
 
 
-def _code(error: pytest.ExceptionInfo) -> str:
-    return error.value.response["Error"]["Code"]
-
-
 def test_put_with_if_none_match_creates_the_object_once(s3):
     """The first create succeeds; the second is a 412."""
     client = s3.client()
     client.put_object(Bucket=BUCKET, Key=KEY, Body=b"one", IfNoneMatch="*")
     with pytest.raises(ClientError) as refusal:
         client.put_object(Bucket=BUCKET, Key=KEY, Body=b"two", IfNoneMatch="*")
-    assert _code(refusal) == "PreconditionFailed"
+    assert refusal.value.response["Error"]["Code"] == "PreconditionFailed"
     assert refusal.value.response["ResponseMetadata"]["HTTPStatusCode"] == 412
     assert s3.content(KEY) == b"one"
 
@@ -32,12 +28,12 @@ def test_put_and_delete_with_if_match_act_on_that_version_only(s3):
         arguments = {"Body": b"new"} if call == client.put_object else {}
         with pytest.raises(ClientError) as missing:
             call(Bucket=BUCKET, Key=KEY, IfMatch='"0123"', **arguments)
-        assert _code(missing) == "NoSuchKey"
+        assert missing.value.response["Error"]["Code"] == "NoSuchKey"
         first = client.put_object(Bucket=BUCKET, Key=KEY, Body=b"one", IfNoneMatch="*")["ETag"]
         second = client.put_object(Bucket=BUCKET, Key=KEY, Body=b"two", IfMatch=first)["ETag"]
         with pytest.raises(ClientError) as stale:
             call(Bucket=BUCKET, Key=KEY, IfMatch=first, **arguments)
-        assert _code(stale) == "PreconditionFailed"
+        assert stale.value.response["Error"]["Code"] == "PreconditionFailed"
         assert s3.content(KEY) == b"two"
         call(Bucket=BUCKET, Key=KEY, IfMatch=second, **arguments)
         assert s3.content(KEY) == (b"new" if arguments else None)
@@ -49,15 +45,15 @@ def test_versioned_bucket_answers_412_for_a_delete_marker(clock):
     client = FakeS3(clock, versioned=True).client()
     with pytest.raises(ClientError) as never_there:
         client.delete_object(Bucket=BUCKET, Key=KEY, IfMatch='"0123"')
-    assert _code(never_there) == "NoSuchKey"
+    assert never_there.value.response["Error"]["Code"] == "NoSuchKey"
     etag = client.put_object(Bucket=BUCKET, Key=KEY, Body=b"one", IfNoneMatch="*")["ETag"]
     client.delete_object(Bucket=BUCKET, Key=KEY, IfMatch=etag)
     with pytest.raises(ClientError) as marker:
         client.delete_object(Bucket=BUCKET, Key=KEY, IfMatch=etag)
-    assert _code(marker) == "PreconditionFailed"
+    assert marker.value.response["Error"]["Code"] == "PreconditionFailed"
     with pytest.raises(ClientError) as gone:
         client.get_object(Bucket=BUCKET, Key=KEY)
-    assert _code(gone) == "NoSuchKey"
+    assert gone.value.response["Error"]["Code"] == "NoSuchKey"
     # A delete marker is no object: the create goes through.
     client.put_object(Bucket=BUCKET, Key=KEY, Body=b"two", IfNoneMatch="*")
 
@@ -121,3 +117,33 @@ def test_timeline_runs_background_threads_one_at_a_time_in_the_order_of_their_ti
         thread.join()
     clock.advance(10)
     assert len(woken) == 4
+
+
+def test_join_with_a_timeout_gives_up_when_the_time_is_over(clock):
+    """A join with a timeout moves the time by that much at most, and leaves a thread that hasn't ended."""
+    stop = clock.event_class()
+    ticks = []
+
+    def tick() -> None:
+        while not stop.wait(4):
+            ticks.append(clock.monotonic() - 1000)
+
+    thread = clock.thread_class(target=tick)
+    thread.start()
+    thread.join(timeout=10)
+    assert ticks == [4, 8] and clock.monotonic() == 1010 and not thread.ended
+    stop.set()
+    thread.join()
+    assert thread.ended and not thread.is_alive() and clock.monotonic() == 1010
+
+
+def test_shut_down_ends_the_threads_a_test_left_behind(clock):
+    """When a test is over, a thread that still waits is woken as if its event were set, and ends."""
+    stop = clock.event_class()
+    woken = []
+    thread = clock.thread_class(target=lambda: woken.append(stop.wait(3600)))
+    thread.start()
+    clock.wait_for_threads()
+    assert not thread.ended
+    clock.shut_down()
+    assert woken == [True] and not thread.is_alive() and not stop.is_set()

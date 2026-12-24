@@ -9,7 +9,6 @@ from botocore.exceptions import ClientError
 from infrahouse_core.aws.s3_bucket import S3Bucket
 from tests.aws.s3_bucket.fake_s3 import (
     BUCKET,
-    STUCK_AFTER,
     FakeS3,
     FakeS3Client,
     FakeSession,
@@ -67,9 +66,9 @@ def clock(monkeypatch) -> Iterator[LockClock]:
     monkeypatch.setattr("infrahouse_core.aws.s3_lock.Event", timeline.event_class)
     monkeypatch.setattr("infrahouse_core.aws.s3_lock.Thread", timeline.thread_class)
     yield timeline
-    for thread in timeline.threads:
-        thread.join(timeout=STUCK_AFTER)
-    assert not [thread.name for thread in timeline.threads if thread.is_alive()], "a renewal thread is left"
+    left = [thread.name for thread in timeline.threads if not thread.ended]
+    timeline.shut_down()
+    assert not left, f"a renewal thread is left: {left}"
 
 
 @pytest.fixture

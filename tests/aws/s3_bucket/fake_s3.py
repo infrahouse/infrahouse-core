@@ -6,6 +6,7 @@ A stand-in for S3 and a clock, for the tests of ``S3Bucket.lock()``. Nothing her
 - :class:`FakeS3` keeps the objects of one bucket in memory, with what the lock relies on: the conditions of
   ``PutObject`` and ``DeleteObject``, ETags that are the MD5 of the content, and a clock of its own, in whole seconds.
 - :class:`FakeS3Client` is one caller's client. A test scripts its failures with :class:`Fault`.
+- :class:`Race` lets real threads try for one lock at the same moment.
 """
 
 import hashlib
@@ -14,10 +15,11 @@ import itertools
 import random
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
-from typing import Any, Callable, Dict, List, Optional, Set, Type, Union
+from typing import Any, Callable, ContextManager, Dict, List, Optional, Set, Type, Union
 
 import botocore.session
 from botocore.exceptions import (
@@ -28,6 +30,7 @@ from botocore.exceptions import (
 )
 from botocore.response import StreamingBody
 
+from infrahouse_core.aws.exceptions import IHS3LockTimeout
 from tests.aws.conftest import FakeClock
 
 BUCKET = "test-bucket"
@@ -35,6 +38,8 @@ ENDPOINT = "https://s3.test.invalid"
 
 #: Seconds of real time a test waits for a renewal thread before it fails. No test gets near it unless it is broken.
 STUCK_AFTER = 30
+#: Seconds of the timeline after which a thread that was to end counts as one that never does.
+FOREVER = 3600
 
 S3_MODEL = botocore.session.get_session().get_service_model("s3")
 OPERATIONS = {"put_object": "PutObject", "get_object": "GetObject", "delete_object": "DeleteObject"}
@@ -67,8 +72,8 @@ class LockClock(FakeClock):
         self._changed = threading.Condition()
         self._parked: List[_Parked] = []
         self._running = 0
-        self._background: Set[int] = set()
         self._order = itertools.count()
+        self._over = False
 
     # --- Public properties ---
 
@@ -99,13 +104,14 @@ class LockClock(FakeClock):
             def wait(self, timeout: Optional[float] = None) -> bool:
                 """Park the calling thread until the event is set or the timeline has moved by ``timeout``."""
                 with clock._changed:
-                    if not self._flag:
+                    if not self._flag and not clock._over:
                         entry = clock._enter(timeout)
                         self._waiting.append(entry)
                         clock._wait_for(entry)
                         if entry in self._waiting:
                             self._waiting.remove(entry)
-                    return self._flag
+                    # When the test is over, every wait ends as if the event were set, so that the thread ends.
+                    return self._flag or clock._over
 
         return Event
 
@@ -117,12 +123,19 @@ class LockClock(FakeClock):
         class Thread(threading.Thread):
             """A real thread, counted as running from ``start()`` until it parks or ends."""
 
+            #: Marks the thread as this timeline's. Its identifier can't: when a thread has ended, a later one gets
+            #: its identifier.
+            timeline = clock
             ended = False
 
             def join(self, timeout: Optional[float] = None) -> None:
-                """Let the time pass until the thread has ended, as a join that blocks does."""
-                clock._advance_until(lambda: self.ended)
-                super().join(timeout)
+                """Let the time pass until the thread has ended, or for ``timeout`` seconds, as a join does."""
+                target = None if timeout is None else clock.now + timeout
+                clock._advance_until(lambda: self.ended, target)
+                if self.ended:
+                    super().join()
+                elif target is not None:
+                    clock.now = max(clock.now, target)
 
             def start(self) -> None:
                 with clock._changed:
@@ -131,7 +144,6 @@ class LockClock(FakeClock):
                 super().start()
 
             def run(self) -> None:
-                clock._background.add(threading.get_ident())
                 try:
                     super().run()
                 finally:
@@ -150,13 +162,32 @@ class LockClock(FakeClock):
         self._advance_until(lambda: False, target)
         self.now = target
 
+    def advance_to(self, started: float, offset: float) -> None:
+        """Move the time to ``offset`` seconds after ``started``."""
+        self.advance(started + offset - self.now)
+
     def pass_time(self, seconds: float) -> None:
         """Let time pass for the calling thread: the test's thread moves the timeline, a background thread waits."""
-        if threading.get_ident() in self._background:
+        if seconds <= 0:
+            return
+        if self._in_background():
             with self._changed:
-                self._wait_for(self._enter(seconds))
+                if not self._over:
+                    self._wait_for(self._enter(seconds))
         else:
             self.advance(seconds)
+
+    def shut_down(self) -> None:
+        """
+        End the test: wake every background thread that waits, as if its event were set, and join them in real
+        time. A thread that a failed test left behind ends here, and can't keep the next test waiting.
+        """
+        with self._changed:
+            self._over = True
+            for entry in list(self._parked):
+                self._wake(entry)
+        for thread in self.threads:
+            threading.Thread.join(thread, STUCK_AFTER)
 
     def sleep(self, seconds: float) -> None:
         """``time.sleep()`` for the code under test, in either kind of thread."""
@@ -175,21 +206,18 @@ class LockClock(FakeClock):
     def _advance_until(self, done: Callable[[], bool], target: Optional[float] = None) -> None:
         """
         Run the background threads, each at its timer, until ``done()`` or until no timer is left up to ``target``.
-        Without a target, time passes for as long as it takes.
+        Without a target, time passes for as long as it takes, up to :data:`FOREVER`.
         """
-        assert threading.get_ident() not in self._background, "only the test's thread moves the time"
+        assert not self._in_background(), "only the test's thread moves the time"
         with self._changed:
+            limit = self.now + FOREVER if target is None else target
             while True:
                 self._settle()
                 if done():
                     break
-                due = [
-                    entry
-                    for entry in self._parked
-                    if entry.wake_at is not None and (target is None or entry.wake_at <= target)
-                ]
+                due = [entry for entry in self._parked if entry.wake_at is not None and entry.wake_at <= limit]
                 if not due:
-                    assert target is not None, "a background thread waits for something that never comes"
+                    assert target is not None, "a background thread never ends"
                     break
                 first = min(due, key=lambda entry: (entry.wake_at, entry.order))
                 self.now = max(self.now, first.wake_at)
@@ -197,12 +225,16 @@ class LockClock(FakeClock):
 
     def _enter(self, seconds: Optional[float]) -> _Parked:
         """Park the calling background thread. The caller holds ``_changed`` and then calls :meth:`_wait_for`."""
-        assert threading.get_ident() in self._background, "the test's thread never waits for the timeline"
+        assert self._in_background(), "the test's thread never waits for the timeline"
         entry = _Parked(None if seconds is None else self.now + seconds, next(self._order))
         self._parked.append(entry)
         self._running -= 1
         self._changed.notify_all()
         return entry
+
+    def _in_background(self) -> bool:
+        """Whether the calling thread is one of this timeline's background threads."""
+        return getattr(threading.current_thread(), "timeline", None) is self
 
     def _settle(self) -> None:
         """Wait until no background thread runs. The caller holds ``_changed``."""
@@ -307,6 +339,10 @@ class FakeS3:
     def client(self) -> "FakeS3Client":
         """A client of this bucket's S3, for one caller."""
         return FakeS3Client(self)
+
+    def leave_a_lock(self, key: str, content: bytes = b"a holder that died\n") -> str:
+        """Write a lock as a holder does that then dies: nobody renews it. Returns its ETag."""
+        return self.put(key, content, "*", None)["ETag"]
 
     def content(self, key: str) -> Optional[bytes]:
         """The content of the object, or ``None`` when there is none."""
@@ -438,9 +474,10 @@ class FakeS3Client:
                 fault.then()
 
     def _answer(self, operation: str, arguments: Dict[str, Any], fault: Fault) -> Dict[str, Any]:
-        if self.down is not None:
+        down = self.down
+        if down is not None:
             self.s3.clock.pass_time(self.down_for)
-            raise self.down()  # pylint: disable=not-callable
+            raise down()
         self.s3.clock.pass_time(fault.before)
         answer: Union[None, Dict[str, Any], Exception] = None
         if fault.lands:
@@ -531,3 +568,47 @@ class Errors:
     def unreachable() -> EndpointConnectionError:
         """S3 can't be reached."""
         return EndpointConnectionError(endpoint_url=ENDPOINT)
+
+
+class Race:
+    """
+    Real threads that try for one lock at the same moment, once each.
+
+    :param clock: The test's timeline.
+    :param takers: How many threads try.
+    """
+
+    def __init__(self, clock: LockClock, takers: int = 8) -> None:
+        self._clock = clock
+        self._takers = takers
+
+    def run(self, lock: Callable[[], ContextManager[Any]]) -> List[ExitStack]:
+        """
+        Let every thread enter ``lock()``, a context manager of its own, after all of them are ready.
+
+        :return: The winners, each still inside its lock: closing a winner's stack releases it.
+        """
+        gate = threading.Barrier(self._takers)
+        winners: List[ExitStack] = []
+        failures: List[BaseException] = []
+
+        def attempt() -> None:
+            holding = ExitStack()
+            gate.wait()
+            try:
+                holding.enter_context(lock())
+            except IHS3LockTimeout:
+                return
+            except BaseException as error:  # pylint: disable=broad-exception-caught
+                failures.append(error)
+                return
+            winners.append(holding)
+
+        threads = [threading.Thread(target=attempt) for _ in range(self._takers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self._clock.wait_for_threads()
+        assert not failures, failures
+        return winners
