@@ -2,16 +2,20 @@
 S3 Bucket resource wrapper.
 
 Provides ``exists`` / ``delete()`` support with dependency-aware teardown
-(delete all object versions and delete markers, then delete the bucket).
+(delete all object versions and delete markers, then delete the bucket),
+and ``lock()``, a lock that needs nothing but the bucket.
 """
 
 from __future__ import annotations
 
+import contextlib
 from logging import getLogger
+from typing import Iterator
 
 from botocore.exceptions import ClientError
 
 from infrahouse_core.aws.base import AWSResource
+from infrahouse_core.aws.s3_lock import S3Lock
 
 LOG = getLogger(__name__)
 
@@ -71,6 +75,64 @@ class S3Bucket(AWSResource):
                 LOG.info("S3 bucket %s does not exist.", self._resource_id)
             else:
                 raise
+
+    @contextlib.contextmanager
+    def lock(self, key: str, timeout: float = 30, lease: float = 60) -> Iterator[S3Lock]:
+        """Global exclusive lock context manager, held by S3's conditional requests: no DynamoDB table.
+
+        The lock is an object in the bucket that S3 lets one caller create (``If-None-Match``). While the ``with``
+        block runs, a background thread writes the lock again four times in a lease (``If-Match``). A holder that
+        died stops writing it, and once the lock wasn't written for a whole lease, by S3's own clock, another
+        caller takes it over. The end of the block deletes the lock, whether the block raised or not.
+
+        A holder that can't renew its lock loses it: S3 refuses a renewal, because another caller took the lock
+        over or the lock is gone, or no write succeeds for a lease, e.g. because S3 can't be reached. ``lock.lost``
+        says so without a call to S3, and ``lock.check()`` raises :class:`IHS3LockLost`. A block that ends normally
+        after the lock was lost raises it too, at its end; an exception of the block itself is never replaced.
+
+        A lock protects only what checks it, and a check is no guarantee for the next moment: work that must not be
+        done twice needs a condition of its own, such as an upload with ``If-None-Match``.
+
+        The caller needs ``s3:GetObject``, ``s3:PutObject`` and ``s3:DeleteObject`` on the key, and
+        ``s3:ListBucket`` on the bucket: without it S3 answers 403 for a lock that isn't there, not 404. A missing
+        permission, a missing bucket or an unreachable S3 raise botocore's own error at once: they never look like
+        a busy lock. In a versioned bucket every renewal leaves a version, so the locks' prefix needs a lifecycle
+        rule that expires noncurrent versions and delete markers.
+
+        :param key: The lock's whole key in the bucket, e.g. ``locks/my-resource``. The key is the lock's alone: an
+            object there that wasn't written for a lease is taken for an expired lock and replaced.
+        :param timeout: How long to try to take the lock, in seconds. ``0`` tries once and doesn't wait.
+        :param lease: How long the lock outlives a holder that died, in seconds, at least
+            :data:`infrahouse_core.aws.s3_lock.MIN_LEASE`. Every caller of one lock must use the same lease. The
+            block may run for longer than the lease: the lock is renewed for as long as the block runs.
+        :return: The lock, for ``lost`` and ``check()``.
+        :raises IHS3LockTimeout: If the lock was another holder's for the whole timeout.
+        :raises IHS3LockLost: At the end of a block that ended normally, if the lock was lost meanwhile.
+        :raises ValueError: If ``lease`` is too small to be renewed safely, or ``timeout`` is negative.
+        :raises ClientError: For every answer of S3's that isn't about the lock, e.g. 403.
+        :raises BotoCoreError: If S3 can't be reached while the lock is taken or released.
+
+        Example::
+
+            bucket = S3Bucket("my-bucket", region="us-east-1")
+            with bucket.lock("locks/my-resource", timeout=30, lease=60) as lock:
+                # Only one process holds this lock at a time.
+                build_image()
+                lock.check()  # Raises IHS3LockLost if the lock was lost meanwhile.
+                publish_image()
+        """
+        lock = S3Lock(
+            self._resource_id, key, lease, region=self._region, role_arn=self._role_arn, session=self._session
+        )
+        lock.acquire(timeout)
+        block_raised = True
+        try:
+            yield lock
+            block_raised = False
+        finally:
+            # The block's own exception is never replaced: an error of the release is then logged, not raised.
+            lock.release(quiet=block_raised)
+        lock.check()
 
     def _delete_all_objects(self) -> None:
         """Delete all object versions and delete markers from the bucket.

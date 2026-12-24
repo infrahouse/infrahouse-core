@@ -369,6 +369,27 @@ class IHItemNotFound(IHDynamoDBException):
     """Requested DynamoDB item doesn't exist"""
 
 
+class IHS3Exception(IHAWSException):
+    """S3 related InfraHouse exception"""
+
+
+class IHS3LockLost(IHS3Exception):
+    """The holder of an S3 lock lost it while it believed it had it.
+
+    S3 refused a renewal, because the lock is another holder's now or is gone, or no write of the lock succeeded for
+    a lease, so that another holder may have taken it over. When errors kept the lock from being renewed, the last of
+    them is the cause (``__cause__``).
+    """
+
+
+class IHS3LockTimeout(IHS3Exception):
+    """An S3 lock was another holder's for the whole timeout.
+
+    Only a lock that somebody holds raises it. A missing permission, a missing bucket or an unreachable S3 raise
+    botocore's own error instead.
+    """
+
+
 class IHSecretsManagerException(IHAWSException):
     """Secrets Manager related InfraHouse exception"""
 
