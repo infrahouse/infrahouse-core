@@ -16,11 +16,6 @@ INTERVAL = 3.75
 GIVEN_UP_AFTER = 13
 
 
-def _leave_a_lock(s3: FakeS3) -> str:
-    """Write a lock as a holder does that then dies: nobody renews it. Returns its ETag."""
-    return s3.client().put_object(Bucket=BUCKET, Key=KEY, Body=b"a holder that died\n", IfNoneMatch="*")["ETag"]
-
-
 # --- A lost answer: S3 took the write, the answer never arrived, and the same request, sent again, is refused. ---
 
 
@@ -40,7 +35,7 @@ def test_lost_answer_when_taking(clock, s3, bucket_of):
 
 def test_lost_answer_when_taking_over(clock, s3, bucket_of):
     """S3 replaced the expired lock and refuses the same request sent again: the lock is the caller's."""
-    stale = _leave_a_lock(s3)
+    stale = s3.leave_a_lock(KEY)
     clock.advance(LEASE + 1)
     holder = s3.client()
     holder.faults = [Fault("put_object"), Fault("put_object", answer="again")]
@@ -124,8 +119,8 @@ def test_lost_answer_when_releasing(clock, s3, bucket_of, versioned):
 
 def test_release_deletes_the_renewal_whose_answer_never_came(clock, s3, bucket_of):
     """
-    The block ends right after S3 took a renewal whose answer never came. The delete on the last known version is
-    refused; the look finds the holder's own renewal there, and the release deletes that version.
+    The block ends right after S3 took a renewal whose answer never came. The release's look finds the holder's own
+    latest write there, a version whose ETag it never got, and deletes that version.
     """
     holder = s3.client()
     with bucket_of(holder).lock(KEY, lease=LEASE) as held:
@@ -134,8 +129,23 @@ def test_release_deletes_the_renewal_whose_answer_never_came(clock, s3, bucket_o
         assert len(s3.written) == 2
         assert not held.lost
     deletes = holder.made("delete_object")
-    assert [call.arguments["IfMatch"] for call in deletes] == [s3.etag_of(s3.written[0]), s3.etag_of(s3.written[1])]
-    assert deletes[0].error.response["Error"]["Code"] == "PreconditionFailed" and deletes[1].error is None
+    assert [call.arguments["IfMatch"] for call in deletes] == [s3.etag_of(s3.written[1])]
+    assert deletes[0].error is None
+    assert s3.content(KEY) is None
+
+
+def test_release_deletes_the_last_version_when_a_renewal_never_arrived(clock, s3, bucket_of):
+    """
+    The block ends right after a renewal that never reached S3. The release's look finds the version before it,
+    which is the holder's too, and deletes it.
+    """
+    holder = s3.client()
+    with bucket_of(holder).lock(KEY, lease=LEASE) as held:
+        holder.faults = [Fault("put_object", lands=False, answer=Errors.read_timeout())]
+        clock.advance(INTERVAL)
+        assert len(s3.written) == 1
+        assert not held.lost
+    assert [call.arguments["IfMatch"] for call in holder.made("delete_object")] == [s3.etag_of(s3.written[0])]
     assert s3.content(KEY) is None
 
 
@@ -161,25 +171,39 @@ def test_conflict_when_renewing_and_releasing_is_tried_again(clock, s3, bucket_o
         holder.faults = [Fault("put_object", lands=False, answer=Errors.conflict("put_object"))]
         clock.advance(LEASE)
         assert not held.lost
-        # The renewal of 3.75 s was sent again after the pause, and the next ones follow from there.
-        assert [round(call.at - started, 2) for call in holder.made("put_object")] == [0, 3.75, 3.95, 7.7, 11.45]
+        # The renewal of 3.75 s was sent again after the pause. The next is due 3.75 s after it was first sent.
+        sent_at = [round(call.at - started, 2) for call in holder.made("put_object")]
+        assert sent_at == [0, 3.75, 3.95, 7.5, 11.25, 15]
         assert holder.made("put_object")[1].arguments == holder.made("put_object")[2].arguments
-        assert len(s3.written) == 4
+        assert len(s3.written) == 5
         holder.faults = [Fault("delete_object", lands=False, answer=Errors.conflict("delete_object"))]
     assert len(holder.made("delete_object")) == 2
     assert s3.content(KEY) is None
 
 
-def test_conflict_that_does_not_end_is_raised_as_it_is(clock, s3, bucket_of):
-    """Five 409s in a row for one request are S3's error, not a busy lock."""
+def test_conflict_that_ends_within_the_timeout_is_waited_out(clock, s3, bucket_of):
+    """Five 409s in a row end one try. A caller with time left tries again a second later, and gets the lock."""
     holder = s3.client()
-    conflicts = [Errors.conflict("put_object") for _ in range(5)]
-    holder.faults = [Fault("put_object", lands=False, answer=conflict) for conflict in conflicts]
+    holder.faults = [Fault("put_object", lands=False, answer=Errors.conflict("put_object")) for _ in range(5)]
+    with bucket_of(holder).lock(KEY, timeout=30, lease=LEASE) as held:
+        assert not held.lost
+        assert len(holder.made("put_object")) == 6
+        assert clock.sleeps == [0.2] * 4 + [1]
+    assert s3.content(KEY) is None
+
+
+@pytest.mark.parametrize("timeout, tries", [(0, 1), (2, 2)])
+def test_conflict_that_outlasts_the_timeout_is_raised_as_it_is(clock, s3, bucket_of, timeout, tries):
+    """409s to the end of the timeout are S3's error, not a busy lock: nobody is known to hold it."""
+    holder = s3.client()
+    conflict = Errors.conflict("put_object")
+    holder.down = lambda: conflict
     with pytest.raises(ClientError) as failure:
-        with bucket_of(holder).lock(KEY, timeout=30, lease=LEASE):
+        with bucket_of(holder).lock(KEY, timeout=timeout, lease=LEASE):
             pytest.fail("the block must not run")
-    assert failure.value is conflicts[-1]
-    assert len(holder.calls) == 5 and clock.sleeps == [0.2] * 4
+    assert failure.value is conflict
+    assert not isinstance(failure.value, IHS3LockTimeout)
+    assert len(holder.calls) == 5 * tries
 
 
 # --- Everything else is raised as it is: a missing permission never looks like a busy lock. ---
@@ -200,7 +224,7 @@ def test_403_for_the_create_is_raised_as_it_is(clock, s3, bucket_of):
 
 def test_403_for_the_look_is_raised_as_it_is(clock, s3, bucket_of):
     """Without s3:GetObject, or without s3:ListBucket when no lock is there, the look is a 403: raised, not waited."""
-    _leave_a_lock(s3)
+    s3.leave_a_lock(KEY)
     holder = s3.client()
     refusal = Errors.access_denied("get_object")
     holder.faults = [Fault("get_object", lands=False, answer=refusal)]
@@ -213,7 +237,7 @@ def test_403_for_the_look_is_raised_as_it_is(clock, s3, bucket_of):
 
 def test_403_for_the_takeover_is_raised_as_it_is(clock, s3, bucket_of):
     """A 403 for the write that replaces an expired lock is raised, and the expired lock is as it was."""
-    _leave_a_lock(s3)
+    s3.leave_a_lock(KEY)
     clock.advance(LEASE + 1)
     holder = s3.client()
     refusal = Errors.access_denied("put_object")
@@ -235,6 +259,28 @@ def test_403_for_the_release_is_raised_as_it_is(s3, bucket_of):
             holder.faults = [Fault("delete_object", lands=False, answer=refusal)]
     assert failure.value is refusal
     assert s3.content(KEY) is not None
+
+
+def test_403_for_the_look_of_the_release_is_raised_as_it_is(s3, bucket_of):
+    """The release looks before it deletes. A 403 for that look is raised, and nothing is deleted."""
+    holder = s3.client()
+    refusal = Errors.access_denied("get_object")
+    with pytest.raises(ClientError) as failure:
+        with bucket_of(holder).lock(KEY, lease=LEASE):
+            holder.faults = [Fault("get_object", lands=False, answer=refusal)]
+    assert failure.value is refusal
+    assert holder.made("delete_object") == [] and s3.content(KEY) is not None
+
+
+@pytest.mark.parametrize("operation", ["get_object", "delete_object"])
+def test_missing_bucket_at_the_release_is_not_a_released_lock(s3, bucket_of, operation):
+    """S3's 404 for the bucket is neither "no lock" at the look nor "deleted" at the delete: it is raised as it is."""
+    holder = s3.client()
+    refusal = FakeS3.error("NoSuchBucket", 404, "GetObject" if operation == "get_object" else "DeleteObject")
+    with pytest.raises(ClientError) as failure:
+        with bucket_of(holder).lock(KEY, lease=LEASE):
+            holder.faults = [Fault(operation, lands=False, answer=refusal)]
+    assert failure.value is refusal
 
 
 def test_403_for_the_renewals_loses_the_lock_and_is_its_cause(clock, s3, bucket_of, caplog):
@@ -277,14 +323,37 @@ def test_look_that_fails_after_a_refused_renewal_is_tried_again(clock, s3, bucke
 
 
 def test_412_for_the_version_s3_shows_is_raised_as_it_is(s3, bucket_of):
-    """S3 refuses to delete the very version it shows as the lock: that says nothing about the lock, so it is raised."""
+    """
+    S3 refuses to delete the version it shows as the lock, and after a second look refuses it again: that says
+    nothing about the lock, so the second refusal is raised.
+    """
     holder = s3.client()
-    refusal = FakeS3.error("PreconditionFailed", 412, "DeleteObject")
+    refusals = [FakeS3.error("PreconditionFailed", 412, "DeleteObject") for _ in range(2)]
     with pytest.raises(ClientError) as failure:
         with bucket_of(holder).lock(KEY, lease=LEASE):
-            holder.faults = [Fault("delete_object", lands=False, answer=refusal)]
+            holder.faults = [Fault("delete_object", lands=False, answer=refusal) for refusal in refusals]
+    assert failure.value is refusals[1]
+    assert [call.operation for call in holder.calls] == [
+        "put_object",
+        "get_object",
+        "delete_object",
+        "get_object",
+        "delete_object",
+    ]
+    assert s3.content(KEY) is not None
+
+
+def test_missing_bucket_at_the_look_is_not_a_free_lock(clock, s3, bucket_of):
+    """S3 refuses the create and then answers the look with NoSuchBucket: raised as it is, not tried again."""
+    s3.leave_a_lock(KEY)
+    holder = s3.client()
+    refusal = FakeS3.error("NoSuchBucket", 404, "GetObject")
+    holder.faults = [Fault("get_object", lands=False, answer=refusal)]
+    with pytest.raises(ClientError) as failure:
+        with bucket_of(holder).lock(KEY, timeout=30, lease=LEASE):
+            pytest.fail("the block must not run")
     assert failure.value is refusal
-    assert [call.operation for call in holder.calls] == ["put_object", "delete_object", "get_object"]
+    assert len(holder.calls) == 2 and clock.sleeps == []
 
 
 def test_unreachable_s3_is_not_a_busy_lock(clock, s3, bucket_of):

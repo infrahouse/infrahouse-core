@@ -8,10 +8,14 @@ counter), so no two versions share an ETag, even where the ETag is the MD5 of th
 
 - **Take.** ``PutObject`` with ``If-None-Match: *``: S3 lets one caller create the object.
 - **Renew.** The holder's background thread writes the lock again, :data:`_RENEWALS_PER_LEASE` times in a lease, with
-  ``If-Match`` on its own last version.
+  ``If-Match`` on its own last version. The next renewal is due that part of a lease after the last write was first
+  sent, not after its answer came.
 - **Take over.** A lock that wasn't written for a whole lease is replaced with ``If-Match`` on the version whose age
-  was read, so only one of many takers gets it, and none does if the holder renewed meanwhile.
-- **Release.** ``DeleteObject`` with ``If-Match``, so nobody deletes another holder's lock.
+  was read, so only one of many takers gets it, and none does if the holder renewed meanwhile. The lease is the
+  holder's, which is in the lock's content, or the taker's own if that is longer: callers with different leases
+  never take a lock over before its holder gives it up.
+- **Release.** A look, then ``DeleteObject`` with ``If-Match``, so nobody deletes another holder's lock. A lock that
+  is gone or another holder's at that look was lost.
 
 **The lease, on both sides.** A lock's age is S3's own: the ``Date`` header of an answer minus its
 ``Last-Modified``, both in whole seconds. So the age can read up to a second more than the time since the write, and
@@ -31,6 +35,7 @@ content and its start time until it is.
 from __future__ import annotations
 
 import json
+import math
 import os
 import socket
 import uuid
@@ -115,6 +120,17 @@ class _Version:
         """What the content says about who wrote it, for a log or an error message."""
         return self.content.decode("utf-8", errors="replace").strip()
 
+    @property
+    def lease(self) -> float:
+        """The lease its holder wrote into it, in seconds, or 0 when the content doesn't say."""
+        try:
+            lease = json.loads(self.content).get("lease")
+        except (ValueError, AttributeError):
+            return 0.0
+        if isinstance(lease, bool) or not isinstance(lease, (int, float)) or not math.isfinite(lease):
+            return 0.0
+        return float(lease)
+
 
 class S3Lock:  # pylint: disable=too-many-instance-attributes
     """
@@ -126,8 +142,8 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
     :param bucket_name: The bucket the lock is in.
     :param key: The lock's whole key in the bucket. The key is the lock's alone: an object there that wasn't written
         for a lease is taken for an expired lock and replaced.
-    :param lease: How long the lock outlives a holder that died, in seconds, at least :data:`MIN_LEASE`. Every caller
-        of one lock must use the same lease: a taker judges the holder's lock by its own.
+    :param lease: How long the lock outlives a holder that died, in seconds, at least :data:`MIN_LEASE`. A caller
+        that finds the lock held judges it by its holder's lease, or by its own if that is longer.
     :param region: AWS region of the bucket.
     :param role_arn: IAM role to assume for the lock's S3 client. Ignored when ``session`` is given.
     :param session: A boto3 session to make the lock's S3 client from, instead of
@@ -200,8 +216,11 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         :raise IHS3LockLost: If taking the lock took the whole lease. The lock is deleted again.
         :raise ValueError: If ``timeout`` is negative.
         :raise RuntimeError: If this object had the lock before.
-        :raise ClientError: For every answer of S3's that isn't about the lock, e.g. a missing permission.
+        :raise ClientError: For every answer of S3's that isn't about the lock, e.g. a missing permission, and at
+            once. Also S3's 409, when it still answers so at the end of the timeout.
         :raise BotoCoreError: If S3 can't be reached.
+
+        An error that is raised after S3 took the caller's write leaves that lock to its lease.
         """
         if timeout < 0:
             raise ValueError(f"timeout must not be negative: {timeout}")
@@ -209,12 +228,22 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
             raise RuntimeError(f"This S3Lock had the lock {self} before: make a new one to take it again")
         deadline = monotonic() + timeout
         while True:
-            how, seen = self._take()
+            conflict = None
+            try:
+                how, seen = self._take()
+            except ClientError as error:
+                code = error.response["Error"]["Code"]
+                if code != _CONFLICT:
+                    raise
+                # Others are writing the key right now: that is a reason to try again, as a busy lock is.
+                how, seen, conflict = None, None, error
             if how is not None:
                 break
             left = deadline - monotonic()
             if left <= 0:
-                held_by = "it was released, and taken again" if seen is None else f"held by {seen.holder}"
+                if conflict is not None:
+                    raise conflict
+                held_by = "it was released while this try was under way" if seen is None else f"held by {seen.holder}"
                 raise IHS3LockTimeout(f"Failed to take the lock {self} in {timeout:g} seconds: {held_by}")
             LOG.debug("The lock %s is busy, waiting: %s", self, "just released" if seen is None else seen.holder)
             sleep(min(_POLL_INTERVAL, left))
@@ -251,6 +280,9 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         Stop renewing the lock, then delete it if it is still this holder's. The renewal thread has ended before the
         delete is sent, so nothing writes the lock after it.
 
+        The clock is asked once more, first: the block is over, and the time the release itself takes doesn't lose
+        the lock. S3 still can: a lock that is gone, or another holder's, when the release looks at it was lost.
+
         A lock that is lost is not an error here: :meth:`check` says so afterwards. Without a lock to release, it
         does nothing: before :meth:`acquire`, or a second time.
 
@@ -260,28 +292,28 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
             lock is lost.
         :raise BotoCoreError: If S3 can't be reached, unless ``quiet`` or the lock is lost.
         """
+        self._lost_by_now()
         with self._state:
-            held = self._etag is not None and not self._released
-        if not held:
-            return
+            if self._etag is None or self._released:
+                return
+            self._released = True
         self._stop.set()
         if self._thread is not None:
             self._thread.join()
-        lost = self._lost_by_now()
-        with self._state:
-            self._released = True
         try:
-            another = self._delete()
+            not_this_holders = self._delete()
         except (ClientError, BotoCoreError) as error:
+            with self._state:
+                lost = self._lost is not None
             if not (quiet or lost):
                 raise
             LOG.warning("Couldn't delete the lock %s, its lease will end it: %s", self, error)
             return
-        if another is None:
+        if not_this_holders is None:
             LOG.info("Released the lock %s", self)
         else:
-            LOG.warning("Didn't release the lock %s: it is another holder's now, %s", self, another.holder)
-            self._lose(f"S3 refused its release: it is another holder's now, {another.holder}")
+            LOG.warning("Didn't release the lock %s: %s", self, not_this_holders)
+            self._lose(f"at its release, {not_this_holders}")
 
     # --- Private properties ---
 
@@ -336,43 +368,47 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         self._sent = monotonic()
         self._settled = False
 
-    def _delete(self) -> Optional[_Version]:
+    def _delete(self) -> Optional[str]:
         """
-        Delete the lock if it is this holder's.
+        Delete the lock if it is still this holder's: a look, then a delete on the version the look found.
 
-        :return: ``None`` when no lock of this holder is left: S3 deleted it, or there was none any more (also in a
-            versioned bucket, where S3 answers 412 for a delete marker). Otherwise the other holder's version.
+        :return: ``None`` when the lock was this holder's and is deleted. That includes a delete that finds no lock
+            after the look had found this holder's: S3 had deleted it and the answer was lost (404, or, in a
+            versioned bucket, 412 for the delete marker and no lock at the next look). Otherwise what the look found
+            in its place, for the log.
         """
+        seen_own = False
+        refused: Optional[str] = None
         while True:
+            seen = self._look()
+            if seen is None:
+                return None if seen_own else "the lock was gone"
+            if seen.etag != self._etag and seen.content != self._content:
+                return f"it was another holder's, {seen.holder}"
+            seen_own = True
             try:
-                self._send(self._client.delete_object, IfMatch=self._etag)
+                self._send(self._client.delete_object, IfMatch=seen.etag)
                 return None
             except ClientError as error:
                 code = error.response["Error"]["Code"]
                 if code == _NO_SUCH_KEY:
                     return None
-                if code != _PRECONDITION_FAILED:
+                if code != _PRECONDITION_FAILED or seen.etag == refused:
+                    # The second 412 for one version: S3 refuses the version it shows, which says nothing about
+                    # the lock.
                     raise
-                refusal = error
-            seen = self._look()
-            if seen is None:
-                return None
-            if seen.content != self._content:
-                return seen
-            if seen.etag == self._etag:
-                # S3 refuses the version it shows: that isn't an answer about the lock.
-                raise refusal
-            # The last renewal landed and its answer was lost: this version is the holder's too.
-            self._etag = seen.etag
+            refused = seen.etag
 
     def _expired(self, seen: _Version) -> bool:
-        """Whether a whole lease has passed, by S3's clock, since S3 took the write of this version."""
-        return seen.age - _S3_TIME_RESOLUTION >= self._lease
+        """
+        Whether a whole lease has passed, by S3's clock, since S3 took the write of this version: the lease its
+        holder wrote into it, or this caller's own if that is longer.
+        """
+        return seen.age - _S3_TIME_RESOLUTION >= max(self._lease, seen.lease)
 
     def _keep(self) -> None:
         """The renewal thread: write the lock again and again, until it is released or lost."""
-        interval = self._lease / _RENEWALS_PER_LEASE
-        wait = interval
+        wait = self._renewal_due_in()
         while not self._stop.wait(wait):
             if self.lost:
                 break
@@ -384,9 +420,14 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
                 LOG.warning("Couldn't renew the lock %s, trying again in %g s: %s", self, _RETRY_PAUSE, error)
                 wait = _RETRY_PAUSE
                 continue
+            except Exception as error:
+                # Not S3's answer and not botocore's failure: nothing renews the lock from here on. The holder
+                # learns it now, with the reason, and the thread ends with the error.
+                self._lose(f"its renewal thread ended with {error!r}", error)
+                raise
             if self.lost:
                 break
-            wait = interval
+            wait = self._renewal_due_in()
 
     def _look(self) -> Optional[_Version]:
         """
@@ -464,6 +505,13 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
             if self._lost is None and monotonic() < self._expires:
                 self._expires = self._sent + self._lease - self._margin
                 self._cause = None
+
+    def _renewal_due_in(self) -> float:
+        """
+        Seconds until the lock is written again: a part of a lease after the last write was first sent. The lease
+        counts from that moment too, so a write that took long, or was sent again, is followed by the next at once.
+        """
+        return max(0.0, self._sent + self._lease / _RENEWALS_PER_LEASE - monotonic())
 
     def _send(self, call: Callable[..., Dict[str, Any]], **arguments: Any) -> Dict[str, Any]:
         """Make a call on the lock's key. While S3 answers 409, another request was in flight: send it again."""

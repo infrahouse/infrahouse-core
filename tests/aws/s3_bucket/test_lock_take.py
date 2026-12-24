@@ -2,9 +2,7 @@
 
 import json
 import logging
-import threading
 from contextlib import ExitStack
-from typing import Callable, List
 
 import pytest
 from botocore.config import Config
@@ -17,52 +15,12 @@ from infrahouse_core.aws.exceptions import (
 )
 from infrahouse_core.aws.s3_bucket import S3Bucket
 from infrahouse_core.aws.s3_lock import MIN_LEASE, S3Lock
-from tests.aws.s3_bucket.fake_s3 import (
-    BUCKET,
-    FakeS3,
-    FakeS3Client,
-    FakeSession,
-    Fault,
-    LockClock,
-)
+from tests.aws.s3_bucket.fake_s3 import BUCKET, FakeSession, Fault, Race
 
 KEY = "locks/my-resource"
 LEASE = MIN_LEASE
 TAKERS = 8
 ROUNDS = 20
-
-
-def _leave_a_lock(s3: FakeS3, key: str = KEY, content: bytes = b"a holder that died\n") -> str:
-    """Write a lock as a holder does that then dies: nobody renews it. Returns its ETag."""
-    return s3.client().put_object(Bucket=BUCKET, Key=key, Body=content, IfNoneMatch="*")["ETag"]
-
-
-def _race(clock: LockClock, s3: FakeS3, bucket_of: Callable[[FakeS3Client], S3Bucket], key: str) -> List[ExitStack]:
-    """Let TAKERS threads try for one lock at the same moment, once each. Returns the winners, still holding it."""
-    gate = threading.Barrier(TAKERS)
-    winners: List[ExitStack] = []
-    failures: List[BaseException] = []
-
-    def attempt() -> None:
-        holding = ExitStack()
-        gate.wait()
-        try:
-            holding.enter_context(bucket_of(s3.client()).lock(key, timeout=0, lease=LEASE))
-        except IHS3LockTimeout:
-            return
-        except BaseException as error:  # pylint: disable=broad-exception-caught
-            failures.append(error)
-            return
-        winners.append(holding)
-
-    threads = [threading.Thread(target=attempt) for _ in range(TAKERS)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    clock.wait_for_threads()
-    assert not failures
-    return winners
 
 
 def test_takes_a_free_lock_and_releases_it(clock, s3, bucket_of, monkeypatch):
@@ -172,7 +130,7 @@ def test_dead_holders_lock_is_taken_over_after_the_lease_and_not_before(clock, s
     another caller's one second after that at the latest.
     """
     clock.advance(phase)
-    stale = _leave_a_lock(s3)
+    stale = s3.leave_a_lock(KEY)
     taker = s3.client()
 
     clock.advance(LEASE)
@@ -196,13 +154,104 @@ def test_age_is_s3s_own_and_a_second_of_it_is_not_trusted(clock, s3, bucket_of):
     A lock written at the very end of one of S3's seconds reads LEASE + 1 s old after LEASE + 0.3 s.
     """
     clock.advance(0.749)  # S3's clock: 12:00:00.999
-    _leave_a_lock(s3)
+    s3.leave_a_lock(KEY)
     clock.advance(LEASE - 0.2)  # 14.8 s later, the age reads 15 s
     with pytest.raises(IHS3LockTimeout):
         with bucket_of(s3.client()).lock(KEY, timeout=0, lease=LEASE):
             pytest.fail("14.8 s isn't a lease of 15 s, though the age reads 15 s")
     clock.advance(0.5)  # 15.3 s later, the age reads 16 s
     with bucket_of(s3.client()).lock(KEY, timeout=0, lease=LEASE) as taken:
+        assert not taken.lost
+
+
+def test_holder_with_a_longer_lease_is_not_taken_over_by_a_caller_with_a_shorter_one(clock, s3, bucket_of):
+    """
+    A holder with a lease of 120 s renews every 30 s. A caller with a lease of 15 s sees a lock 17 s old, which is
+    over its own lease: it judges the lock by the lease its holder wrote into it, and waits.
+    """
+    taker = s3.client()
+    with bucket_of(s3.client()).lock(KEY, lease=120) as held:
+        for _ in range(240):
+            clock.advance(1)
+            with pytest.raises(IHS3LockTimeout):
+                with bucket_of(taker).lock(KEY, timeout=0, lease=LEASE):
+                    pytest.fail("two holders: the first renews, by its own lease")
+            assert not held.lost
+    assert all("IfMatch" not in call.arguments for call in taker.made("put_object"))
+
+
+@pytest.mark.parametrize(
+    "holders_lease, takers_lease, taken_over_after",
+    [(120, 15, 121), (15, 120, 121), (15.5, 15, 17), (15, 15.5, 17)],
+    ids=["holder's is longer", "taker's is longer", "holder's has a fraction", "taker's has a fraction"],
+)
+def test_dead_holders_lock_is_judged_by_the_longer_of_the_two_leases(
+    clock, s3, bucket_of, holders_lease, takers_lease, taken_over_after
+):
+    """A dead holder's lock is taken over a second after the longer lease, the holder's or the taker's: no sooner."""
+    with bucket_of(s3.client()).lock(KEY, lease=holders_lease):
+        died_with = s3.content(KEY)
+    s3.leave_a_lock(KEY, died_with)
+    taker = s3.client()
+
+    clock.advance(taken_over_after - 1)
+    with pytest.raises(IHS3LockTimeout):
+        with bucket_of(taker).lock(KEY, timeout=0, lease=takers_lease):
+            pytest.fail("the longer lease isn't over")
+    clock.advance(1)
+    with bucket_of(taker).lock(KEY, timeout=0, lease=takers_lease) as taken:
+        assert not taken.lost
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"not JSON\n",
+        b"[60]\n",
+        b'{"lease": "600"}\n',
+        b'{"lease": true}\n',
+        b'{"lease": Infinity}\n',
+        b'{"lease": NaN}\n',
+    ],
+)
+def test_lock_that_does_not_say_its_lease_is_judged_by_the_callers_own(clock, s3, bucket_of, content):
+    """Content that gives no usable lease doesn't keep a lock: the caller's own lease decides."""
+    s3.leave_a_lock(KEY, content)
+    clock.advance(LEASE + 1)
+    with bucket_of(s3.client()).lock(KEY, timeout=0, lease=LEASE) as taken:
+        assert not taken.lost
+
+
+def test_callers_own_write_that_lands_late_is_not_its_lock(clock, s3, bucket_of):
+    """
+    A create that S3 refused arrives a second time, late, after the holder is gone: a copy that was held up on the
+    way. The lock now has the caller's ID, but not its latest write, and nobody knows since when: the caller doesn't
+    take it for its own. It waits for the lease, as for anybody's lock.
+    """
+    taker = s3.client()
+    holding = ExitStack()
+    holding.enter_context(bucket_of(s3.client()).lock(KEY, lease=LEASE))
+
+    def the_copy_arrives() -> None:
+        holding.close()
+        s3.client().put_object(
+            Bucket=BUCKET, Key=KEY, Body=taker.made("put_object")[0].arguments["Body"], IfNoneMatch="*"
+        )
+
+    # After the taker's second look, the holder releases the lock and the copy of the first create lands.
+    taker.faults = [Fault("get_object"), Fault("get_object", then=the_copy_arrives)]
+    with pytest.raises(IHS3LockTimeout):
+        with bucket_of(taker).lock(KEY, timeout=LEASE - 1, lease=LEASE):
+            pytest.fail("the caller took a write of unknown age for its lock")
+    orphan = json.loads(s3.content(KEY))
+    assert (
+        orphan["write"] == 1
+        and orphan["holder"] == json.loads(taker.made("put_object")[-1].arguments["Body"])["holder"]
+    )
+
+    # Once its lease is over, the caller takes it over like any expired lock.
+    clock.advance(3)
+    with bucket_of(taker).lock(KEY, timeout=0, lease=LEASE) as taken:
         assert not taken.lost
 
 
@@ -236,7 +285,7 @@ def test_many_threads_at_a_free_lock_have_one_winner(clock, s3, bucket_of):
     s3.jitter = 0.002
     for number in range(ROUNDS):
         key = f"locks/race-{number}"
-        winners = _race(clock, s3, bucket_of, key)
+        winners = Race(clock, TAKERS).run(lambda key=key: bucket_of(s3.client()).lock(key, timeout=0, lease=LEASE))
         assert len(winners) == 1, f"round {number}"
         winners[0].close()
         assert s3.content(key) is None
@@ -247,9 +296,9 @@ def test_many_threads_at_an_expired_lock_have_one_winner(clock, s3, bucket_of):
     s3.jitter = 0.002
     for number in range(ROUNDS):
         key = f"locks/race-{number}"
-        _leave_a_lock(s3, key)
+        s3.leave_a_lock(key)
         clock.advance(LEASE + 1)
-        winners = _race(clock, s3, bucket_of, key)
+        winners = Race(clock, TAKERS).run(lambda key=key: bucket_of(s3.client()).lock(key, timeout=0, lease=LEASE))
         assert len(winners) == 1, f"round {number}"
         assert json.loads(s3.content(key))["write"] == 2
         winners[0].close()
@@ -282,13 +331,13 @@ def test_lock_object_is_for_one_acquire_and_one_release(clock, s3):
     assert len(s3.written) == 5 and not lock.lost
     lock.release()
     lock.release()
-    assert [call.operation for call in holder.calls] == ["put_object"] * 5 + ["delete_object"]
+    assert [call.operation for call in holder.calls] == ["put_object"] * 5 + ["get_object", "delete_object"]
     assert s3.content(KEY) is None and not lock.lost
     assert not clock.threads[0].is_alive()
 
     with pytest.raises(RuntimeError, match="make a new one to take it again"):
         lock.acquire(timeout=0)
-    assert len(holder.calls) == 6
+    assert len(holder.calls) == 7
 
 
 def test_session_and_region_hold_for_the_lock(s3):
@@ -346,7 +395,7 @@ def test_log_says_who_took_the_lock_how_and_that_it_was_released(clock, s3, buck
     ]
 
     caplog.clear()
-    _leave_a_lock(s3)
+    s3.leave_a_lock(KEY)
     clock.advance(LEASE + 1)
     with bucket_of(s3.client()).lock(KEY, lease=LEASE):
         holder_id = json.loads(s3.content(KEY))["holder"]
