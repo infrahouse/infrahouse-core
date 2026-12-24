@@ -216,11 +216,11 @@ def test_renewal_that_s3_took_and_never_answered_is_found_by_the_next_try(clock,
     assert s3.content(KEY) is None
 
 
-def test_release_does_not_wait_for_a_call_that_was_given_up(clock, s3, bucket_of):
+def test_release_waits_for_a_renewal_that_was_given_up(clock, s3, bucket_of):
     """
-    A renewal is held up on its way to S3 for 100 s and given up. The block ends meanwhile: the release doesn't wait
-    for that call, and deletes the lock. When the renewal arrives at last, it is a write on a version that is gone,
-    and S3 refuses it: nothing writes the lock after its release.
+    A renewal is held up on its way to S3 for 100 s and given up. The block ends meanwhile. Nothing can interrupt
+    that call, so the release waits for it. It arrives at 103.75 s, and S3 takes it, since the lock is still this
+    holder's. Then the release looks, and deletes that version. No thread is left, and nothing writes the lock later.
     """
     holder = s3.client()
     started = clock.monotonic()
@@ -228,21 +228,79 @@ def test_release_does_not_wait_for_a_call_that_was_given_up(clock, s3, bucket_of
         holder.faults = [Fault("put_object", before=100)]
         clock.advance_to(started, INTERVAL + 1)
         assert not held.lost
-    # The renewal thread waited out its 1.875 s for the call, and ended. The call's own thread is still out.
-    assert clock.monotonic() == started + INTERVAL + BUDGET
-    assert [thread.ended for thread in clock.threads] == [True, False]
-    assert s3.content(KEY) is None and len(s3.written) == 1
-    assert holder.calls[-1].operation == "delete_object" and holder.calls[-1].error is None
+    assert clock.monotonic() == started + INTERVAL + 100
+    assert len(clock.threads) == 2 and not any(thread.is_alive() for thread in clock.threads)
+    assert not held.lost
+    assert len(s3.written) == 2 and s3.content(KEY) is None
+    release = holder.made("delete_object")[0]
+    assert release.arguments["IfMatch"] == s3.etag_of(s3.written[1]) and release.at == started + INTERVAL + 100
+    calls = len(holder.calls)
+    clock.advance(10 * LEASE)
+    assert len(holder.calls) == calls and len(s3.written) == 2
 
-    with bucket_of(s3.client()).lock(KEY, timeout=0, lease=LEASE) as taken:
-        new_content = s3.content(KEY)
-        clock.advance_to(started, INTERVAL + 100)
-        late = holder.made("put_object")[1]
-        assert late.error.response["Error"]["Code"] == "PreconditionFailed"
-        assert json.loads(s3.content(KEY))["holder"] == json.loads(new_content)["holder"]
+
+@pytest.mark.parametrize("failing", ["get_object", "delete_object"])
+def test_no_renewal_arrives_after_a_release_that_failed(clock, s3, bucket_of, failing):
+    """
+    A renewal is held up for 11.25 s and given up, and the block ends at 4.75 s. The release fails with a 403, on
+    its look or on its delete, so the lock stays where it is, and the version the renewal is conditional on with it.
+    Had the release not waited for that call, it would have written the lock at 15 s, long after the block. The
+    release waits: the write lands while the release is still going on, the 403 is raised at 15 s, no thread is left
+    and nothing writes the lock after that. The lock goes with its lease, counted from that write.
+    """
+    holder, taker = s3.client(), s3.client()
+    started = clock.monotonic()
+    refusal = Errors.access_denied(failing)
+    with pytest.raises(ClientError) as failure:
+        with bucket_of(holder).lock(KEY, lease=LEASE):
+            holder.faults = [Fault("put_object", before=11.25), Fault(failing, lands=False, answer=refusal)]
+            clock.advance_to(started, 4.75)
+    assert failure.value is refusal
+    assert clock.monotonic() == started + 15
+    assert len(clock.threads) == 2 and not any(thread.is_alive() for thread in clock.threads)
+    assert [call.at - started for call in holder.made("put_object")] == [0, 3.75]
+    assert len(s3.written) == 2 and json.loads(s3.content(KEY))["write"] == 2
+
+    calls = len(holder.calls)
+    clock.advance_to(started, 30)
+    with pytest.raises(IHS3LockTimeout):
+        with bucket_of(taker).lock(KEY, timeout=0, lease=LEASE):
+            pytest.fail("the lease of the write of 15 s isn't over")
+    clock.advance(1)
+    with bucket_of(taker).lock(KEY, timeout=0, lease=LEASE) as taken:
         assert not taken.lost
-    assert all(thread.ended for thread in clock.threads)
-    assert all(json.loads(body)["holder"] != json.loads(s3.written[0])["holder"] for body in s3.written[1:])
+    assert len(holder.calls) == calls
+    assert len({json.loads(body)["holder"] for body in s3.written[:2]}) == 1 and len(s3.written) == 3
+
+
+def test_release_that_waited_past_its_lease_leaves_the_next_holders_lock_alone(clock, s3, bucket_of):
+    """
+    The block ends at 4.75 s, with the lock, and the release waits 100 s for a renewal that was given up. The lease
+    runs out meanwhile, and at 20 s another caller takes the lock over, as it may. The late renewal is refused. The
+    release finds the other holder's lock, deletes nothing and raises nothing: the block had the lock to its end.
+    """
+    holder = s3.client()
+    started = clock.monotonic()
+    taking = ExitStack()
+    alarm = clock.event_class()
+
+    def take_over_at_20_seconds() -> None:
+        alarm.wait(20 - 4.75)
+        taking.enter_context(bucket_of(s3.client()).lock(KEY, timeout=0, lease=LEASE))
+
+    with bucket_of(holder).lock(KEY, lease=LEASE) as held:
+        holder.faults = [Fault("put_object", before=100)]
+        clock.advance_to(started, 4.75)
+        assert not held.lost
+        clock.thread_class(target=take_over_at_20_seconds).start()
+    assert clock.monotonic() == started + INTERVAL + 100
+    assert not held.lost
+    late = holder.made("put_object")[1]
+    assert late.at == started + INTERVAL and late.error.response["Error"]["Code"] == "PreconditionFailed"
+    assert holder.made("delete_object") == []
+    assert json.loads(s3.content(KEY))["holder"] != json.loads(s3.written[0])["holder"]
+    taking.close()
+    assert s3.content(KEY) is None
 
 
 def test_failed_renewal_is_logged_and_tried_again(clock, s3, bucket_of, caplog):
@@ -444,9 +502,9 @@ def test_calls_that_hang_do_not_keep_the_holder_from_knowing(clock, s3, bucket_o
 def test_block_that_ended_with_the_lock_is_not_told_it_lost_it_during_the_release(clock, s3, bucket_of):
     """
     The block ends at 12.5 s, with the lock, while a renewal waits for an answer. The release waits for the renewal
-    thread, until it gives that call up at 14.25 s, past the 13 s at which the lock would have been given up. That
-    is the release's time, not the block's: the block held the lock to its end, so nothing is raised, and the lock
-    is deleted.
+    thread, and for the two calls it gave up, until the last of them fails at 17.375 s: past the 13 s at which the
+    lock would have been given up. That is the release's time, not the block's: the block held the lock to its end,
+    so nothing is raised, and the lock is deleted.
     """
     holder = s3.client()
     started = clock.monotonic()
@@ -454,14 +512,12 @@ def test_block_that_ended_with_the_lock_is_not_told_it_lost_it_during_the_releas
         holder.down, holder.down_for = Errors.read_timeout, 5
         clock.advance_to(started, 12.5)
         assert not held.lost
-        # The renewal sent at 12.375 s is still waiting for its answer. S3 is back for what comes after it.
+        # The renewals sent at 9.5 s and 12.375 s are still out. S3 is back for what comes after them.
         holder.down = None
-    assert clock.monotonic() == started + 12.375 + BUDGET
+    assert clock.monotonic() == started + 12.375 + 5
     assert not held.lost
-    assert clock.threads[0].ended
-    assert s3.content(KEY) is None
-    clock.advance(10)
-    assert all(thread.ended for thread in clock.threads) and len(s3.written) == 1
+    assert not any(thread.is_alive() for thread in clock.threads)
+    assert s3.content(KEY) is None and len(s3.written) == 1
 
 
 def test_lost_lock_stays_lost_and_is_never_written_again(clock, s3, bucket_of):

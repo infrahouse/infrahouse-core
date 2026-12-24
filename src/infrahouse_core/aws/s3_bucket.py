@@ -90,7 +90,9 @@ class S3Bucket(AWSResource):
         was suspended: the lease is counted on a clock that goes on while the host sleeps. ``lock.lost``
         says so without a call to S3, and ``lock.check()`` raises :class:`IHS3LockLost`. A block that ends normally
         after the lock was lost raises it too, at its end; an exception of the block itself is never replaced. The
-        release looks at the lock before it deletes it: a lock that is gone or another holder's by then was lost.
+        release looks at the lock before it deletes it: a lock that is gone or another holder's by then, while the
+        lease still ran, was lost. Before that it waits for every renewal that got no answer and is still out, so
+        that nothing writes the lock after the block, also when the release fails.
 
         A lock protects only what checks it, and a check is no guarantee for the next moment: work that must not be
         done twice needs a condition of its own, such as an upload with ``If-None-Match``.

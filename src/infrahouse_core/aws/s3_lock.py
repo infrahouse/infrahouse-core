@@ -37,9 +37,11 @@ content and its start time until it is.
 **A call that doesn't end.** botocore's timeouts are for a connection and for each wait for data, not for a call:
 name resolution isn't under them, and a server that answers a byte at a time never trips them. So a renewal runs in
 a thread of its own, and the renewal thread stops waiting for it when its share of the lease is over
-(:data:`_RENEWAL_BUDGET_SHARE`) and tries again. The call that was given up can't be interrupted. If it still
-reaches S3, it is a write on a version that is gone by then, which S3 refuses, or it is the write the next try finds
-there.
+(:data:`_RENEWAL_BUDGET_SHARE`) and tries again. The call that was given up can't be interrupted. While the lock
+is held, that does no harm: if it still reaches S3, it is a write on a version that a later write replaced, which S3
+refuses, or it is the write the next try finds there. After the lock it would: if the release failed, the version
+it is conditional on would still be there, and it would write the lock again. So the release waits for every such
+call to end before it looks at the lock and deletes it.
 """
 
 from __future__ import annotations
@@ -57,7 +59,7 @@ from email.utils import parsedate_to_datetime
 from logging import getLogger
 from threading import Event, Lock, Thread
 from time import sleep
-from typing import Callable, Generic, Optional, Tuple, TypeVar
+from typing import Callable, Generic, List, Optional, Tuple, TypeVar
 
 from boto3 import Session
 from botocore.client import BaseClient
@@ -153,7 +155,7 @@ class HostClock:
 monotonic = HostClock.seconds
 
 
-class _Call(Generic[Result]):  # pylint: disable=too-few-public-methods
+class _Call(Generic[Result]):
     """
     A call in a thread of its own, so that its caller can stop waiting for it. A call that can't be interrupted, such
     as one that is stuck resolving a name, is given up, and its result or error is dropped when it comes.
@@ -168,7 +170,18 @@ class _Call(Generic[Result]):  # pylint: disable=too-few-public-methods
         self._error: Optional[Exception] = None
         self._thread = Thread(target=self._run, name=name, daemon=True)
 
+    # --- Public properties ---
+
+    @property
+    def running(self) -> bool:
+        """Whether the call has started and hasn't ended."""
+        return self._thread.is_alive()
+
     # --- Public methods ---
+
+    def finish(self) -> None:
+        """Wait for the call to end, however long that takes. What it returns or raises is dropped."""
+        self._thread.join()
 
     def result(self, budget: float) -> Result:
         """
@@ -280,6 +293,9 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         self._released = False
         self._stop = Event()
         self._thread: Optional[Thread] = None
+        # The renewals that got no answer in time and are still out. Only the renewal thread adds to it, and the
+        # release reads it once that thread has ended.
+        self._given_up: List[_Call] = []
 
     def __str__(self) -> str:
         return f"s3://{self._bucket_name}/{self._key}"
@@ -369,10 +385,14 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
     def release(self, quiet: bool = False) -> None:
         """
         Stop renewing the lock, then delete it if it is still this holder's. The renewal thread has ended before the
-        delete is sent, so nothing writes the lock after it.
+        delete is sent, and so has every renewal that was given up: the release waits for those calls, however long
+        botocore takes to end them. So nothing writes the lock after the release, also when the release fails and
+        the lock stays where it is.
 
         The clock is asked once more, first: the block is over, and the time the release itself takes doesn't lose
-        the lock. S3 still can: a lock that is gone, or another holder's, when the release looks at it was lost.
+        the lock. S3 still can: a lock that is gone, or another holder's, when the release looks at it was lost, if
+        the holder's lease was still running at that look. After a release that waited past the lease, it only
+        means that the lease ran out, after the block.
 
         A lock that is lost is not an error here: :meth:`check` says so afterwards. Without a lock to release, it
         does nothing: before :meth:`acquire`, or a second time.
@@ -392,8 +412,12 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         self._stop.set()
         if self._thread is not None:
             self._thread.join()
+        for call in self._given_up:
+            call.finish()
         try:
-            not_this_holders = self._delete()
+            seen = self._look()
+            lease_was_running = monotonic() < self._expires
+            not_this_holders = self._delete(seen)
         except Exception as error:  # pylint: disable=broad-exception-caught
             # Any error, not only S3's and botocore's: credentials that can't be refreshed raise a RuntimeError. It
             # must not replace the exception of the block, or hide that the lock was lost. Otherwise it is raised.
@@ -405,9 +429,11 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
             return
         if not_this_holders is None:
             LOG.info("Released the lock %s", self)
-        else:
+        elif lease_was_running:
             LOG.warning("Didn't release the lock %s: %s", self, not_this_holders)
             self._lose(f"at its release, {not_this_holders}")
+        else:
+            LOG.info("The lease of the lock %s was over when its release looked at it: %s", self, not_this_holders)
 
     # --- Private properties ---
 
@@ -467,12 +493,13 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         self._sent = monotonic()
         self._settled = False
 
-    def _delete(self) -> Optional[str]:
+    def _delete(self, seen: Optional[_Version]) -> Optional[str]:
         """
-        Delete the lock if it is still this holder's: a look, then a delete on the version the look found.
+        Delete the lock if it is still this holder's, on the version that a look found.
 
+        :param seen: What the release's first look found.
         :return: ``None`` when the lock was this holder's and is deleted. That includes a delete that finds no lock
-            after the look had found this holder's: S3 had deleted it and the answer was lost (404, or, in a
+            after a look had found this holder's: S3 had deleted it and the answer was lost (404, or, in a
             versioned bucket, 412 for the delete marker and no lock at the next look). Otherwise what the look found
             in its place, for the log.
         """
@@ -480,7 +507,6 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         refused: Optional[str] = None
         conflicts = 0
         while True:
-            seen = self._look()
             if seen is None:
                 return None if seen_own else "the lock was gone"
             if seen.etag != self._etag and seen.content != self._content:
@@ -496,12 +522,13 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
                 if code == _CONFLICT and conflicts < _CONFLICT_ATTEMPTS - 1:
                     conflicts += 1
                     sleep(_CONFLICT_PAUSE)
-                    continue
-                if code != _PRECONDITION_FAILED or seen.etag == refused:
+                elif code != _PRECONDITION_FAILED or seen.etag == refused:
                     # Also the second 412 for one version: S3 refuses the version it shows, which says nothing
                     # about the lock.
                     raise
-            refused = seen.etag
+                else:
+                    refused = seen.etag
+            seen = self._look()
 
     def _expired(self, seen: _Version) -> bool:
         """
@@ -603,13 +630,17 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         it.
 
         :raise TimeoutError: If the write got no answer in that time. It is given up, and the next try sends it
-            again.
+            again. The call is kept for the release, which waits for it.
         """
         if self._settled:
             self._begin_write()
         content, last_etag = self._content, self._etag
         call = _Call(lambda: self._write(content, IfMatch=last_etag), f"s3-lock-call:{self._key}")
-        etag, seen = call.result(self._renewal_budget)
+        try:
+            etag, seen = call.result(self._renewal_budget)
+        finally:
+            if call.running:
+                self._given_up.append(call)
         self._settled = True
         if etag is None:
             whose = "the lock is gone" if seen is None else f"it is another holder's now, {seen.holder}"
