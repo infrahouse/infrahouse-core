@@ -9,6 +9,7 @@ Welcome to InfraHouse Core's documentation!
    installation
    usage
    github_app_kms
+   locks
    architecture
    migration
    modules

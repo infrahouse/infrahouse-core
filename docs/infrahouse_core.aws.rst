@@ -356,6 +356,14 @@ infrahouse\_core.aws.s3\_bucket module
    :undoc-members:
    :show-inheritance:
 
+infrahouse\_core.aws.s3\_lock module
+------------------------------------
+
+.. automodule:: infrahouse_core.aws.s3_lock
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 infrahouse\_core.aws.security\_group module
 -------------------------------------------
 

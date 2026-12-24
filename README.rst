@@ -61,6 +61,8 @@ AWS Classes
 * **ASGInstance** - EC2 instance within an AutoScaling Group (lifecycle state, protection, health)
 * **ASG** - AutoScaling Group lifecycle management (instance refresh, lifecycle hooks)
 * **DynamoDBTable** - DynamoDB operations with distributed locking support
+* **S3Bucket** - ``lock()``, a distributed lock that needs only an S3 bucket: S3's conditional requests hold it,
+  its holder renews it, and a holder that died is replaced after a lease
 * **Route53 Zone** - DNS record management (add/delete A records)
 * **Secret** - AWS Secrets Manager operations (create, read, update, delete)
 * **InstanceIdentity** - Verify an EC2 instance identity document with its RSA-2048 PKCS#7 signature and AWS's
@@ -135,6 +137,42 @@ DynamoDB Distributed Lock
     with table.lock("my-resource", timeout=30):
         # Critical section - only one process can hold this lock
         do_exclusive_work()
+
+S3 Distributed Lock
+~~~~~~~~~~~~~~~~~~~
+
+A lock that needs only an S3 bucket, no DynamoDB table. The holder renews it for as long as the block runs, and
+another caller takes it over once its holder has died and a lease has passed.
+
+.. code-block:: python
+
+    from infrahouse_core.aws.exceptions import IHS3LockLost, IHS3LockTimeout
+    from infrahouse_core.aws.s3_bucket import S3Bucket
+
+    bucket = S3Bucket("my-bucket", region="us-east-1")
+
+    try:
+        with bucket.lock("locks/my-resource", timeout=30, lease=60) as lock:
+            # Only one process holds this lock at a time
+            build_image()
+            lock.check()  # Raises IHS3LockLost if the lock was lost meanwhile
+            publish_image()
+    except IHS3LockTimeout:
+        ...  # Another holder had the lock for the whole 30 seconds
+    except IHS3LockLost:
+        ...  # The lock was lost while the block ran
+
+* **Which lock:** the S3 lock when the callers already have a bucket, or when the work can take longer than anybody
+  wants to guess; the DynamoDB lock when they already have a table and the work is short. Its ``ttl`` is a fixed
+  expiry that nobody renews.
+* **Permissions:** ``s3:GetObject``, ``s3:PutObject`` and ``s3:DeleteObject`` on the lock's key, and
+  ``s3:ListBucket`` on the bucket.
+* **A lock protects only what checks it.** Work that must not be done twice also needs a condition of its own, such
+  as an upload with ``If-None-Match``.
+* **In a versioned bucket** every renewal leaves a version, so the locks' prefix needs a lifecycle rule.
+
+`Distributed locks <https://infrahouse-core.readthedocs.io/en/stable/locks.html>`_ has the rest: how the lock works,
+how a holder learns that it lost it, and the errors.
 
 Route53 DNS Management
 ~~~~~~~~~~~~~~~~~~~~~~

@@ -22,6 +22,8 @@ Supporting modules provide logging, timeouts, filesystem helpers, and input vali
     │   ├── base.py              # AWSResource base class
     │   ├── ec2_instance.py      # EC2 + SSM command execution
     │   ├── dynamodb.py          # DynamoDB table + distributed locking
+    │   ├── s3_bucket.py         # S3 bucket + lock() that needs only the bucket
+    │   ├── s3_lock.py           # The S3 lock: take, renew, lose, take over, release
     │   ├── secretsmanager.py    # Secrets Manager wrapper
     │   ├── instance_identity.py # Verify signed EC2 instance identity documents
     │   ├── route53/zone.py      # DNS record management

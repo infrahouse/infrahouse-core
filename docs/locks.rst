@@ -1,0 +1,135 @@
+=================
+Distributed locks
+=================
+
+Two classes give a lock that holds across processes and hosts:
+:meth:`DynamoDBTable.lock() <infrahouse_core.aws.dynamodb.DynamoDBTable.lock>` and
+:meth:`S3Bucket.lock() <infrahouse_core.aws.s3_bucket.S3Bucket.lock>`. Both are context managers.
+
+Which lock to use
+=================
+
+* **The S3 lock**, when the callers already have a bucket, or when the work can take longer than anybody wants to
+  guess. It needs no DynamoDB table. Its holder renews it for as long as the block runs, so ``lease`` is only how
+  long the lock outlives a holder that died, and the holder learns when it lost the lock.
+* **The DynamoDB lock**, when the callers already have a table and the work is short and its length is known. Its
+  ``ttl`` is a fixed expiry: nobody renews the lock, so a block that runs longer than ``ttl`` loses it without
+  noticing, and a holder that died keeps the others out until ``ttl`` is over. Taking and releasing it are one
+  request each.
+
+Neither is fair: whoever tries first after a release has the lock.
+
+The S3 lock
+===========
+
+.. code-block:: python
+
+    from infrahouse_core.aws.exceptions import IHS3LockLost, IHS3LockTimeout
+    from infrahouse_core.aws.s3_bucket import S3Bucket
+
+    bucket = S3Bucket("my-bucket", region="us-east-1")
+    try:
+        with bucket.lock("locks/my-resource", timeout=30, lease=60) as lock:
+            build_image()
+            lock.check()  # Raises IHS3LockLost if the lock was lost meanwhile.
+            publish_image()
+    except IHS3LockTimeout:
+        ...  # Another holder had the lock for the whole 30 seconds.
+    except IHS3LockLost:
+        ...  # The lock was lost while the block ran.
+
+``key`` is the lock's whole key in the bucket, and the key is the lock's alone: an object there that wasn't written
+for a lease is taken for an expired lock and replaced. ``timeout`` is how long to try; ``0`` tries once and doesn't
+wait. ``lease`` is how long the lock outlives a holder that died, at least 15 seconds
+(:data:`~infrahouse_core.aws.s3_lock.MIN_LEASE`); a smaller one is a ``ValueError``. Every caller of one lock must use
+the same lease: a taker judges the holder's lock by its own. The bucket's ``region``, ``role_arn`` and ``session``
+hold for the lock too.
+
+How it works
+------------
+
+The lock is one object, and S3's conditional requests hold it, as they hold Terraform's lock file.
+
+* **Take.** ``PutObject`` with ``If-None-Match: *``: S3 lets one caller create the object. Its content names the
+  holder: a random ID, the host name, the process ID and the lease.
+* **Renew.** A background thread writes the lock again four times in a lease, with ``If-Match`` on its own last
+  version.
+* **Lose.** The holder has lost the lock when S3 refuses a renewal, because the lock is another holder's or is gone,
+  or when no write has succeeded for a lease, e.g. because S3 can't be reached.
+* **Take over.** A lock that wasn't written for a whole lease is replaced, with ``If-Match`` on the version whose age
+  was read: only one of many callers gets it, and none does if the holder renewed meanwhile.
+* **Release.** ``DeleteObject`` with ``If-Match``, at the end of the block, whether it raised or not. Nobody deletes
+  another holder's lock. A process that is killed leaves its lock, and the lease ends it.
+
+The lock's age is S3's own: the ``Date`` header of an answer minus its ``Last-Modified``. No host's clock is in it.
+Both have a resolution of one second, so a caller takes a lock over only once its age reads a second more than the
+lease. The holder counts on its monotonic clock, from before it sent its last successful write, and takes the lock
+for lost two seconds before the lease is over, or 5% of the lease if that is more. So the holder gives the lock up
+before anybody else can have it.
+
+Losing the lock
+---------------
+
+``lock.lost`` says whether the lock is lost, without a call to S3, and ``lock.check()`` raises
+:class:`~infrahouse_core.aws.exceptions.IHS3LockLost` if it is. Once lost, a lock stays lost. A block that ends
+normally after the lock was lost raises ``IHS3LockLost`` at its end, so that a caller that never asked doesn't
+believe it was alone. An exception of the block itself is never replaced.
+
+.. warning::
+
+    **A lock protects only what checks it.** Between a check and the step after it, the lock can be lost. Work that
+    must not be done twice also needs a condition of its own, such as an upload with ``If-None-Match``, which S3
+    refuses when another holder published first.
+
+    A host that is suspended doesn't count the pause on its monotonic clock. When it wakes, ``lost`` can be ``False``
+    although another holder has the lock, until S3 refuses the next renewal, a quarter of a lease later at most.
+
+Errors
+------
+
+* :class:`~infrahouse_core.aws.exceptions.IHS3LockTimeout`: the lock was another holder's for the whole timeout.
+* :class:`~infrahouse_core.aws.exceptions.IHS3LockLost`: the holder lost the lock. When errors kept it from being
+  renewed, the last of them is its cause.
+* Everything else is botocore's own error, raised as it is and at once: S3's 403 for a missing permission, its 404 for
+  a missing bucket, or a connection error. They never look like a busy lock, so no caller waits for a lock that it
+  could never take.
+
+Both lock errors are under :class:`~infrahouse_core.aws.exceptions.IHS3Exception`.
+
+The renewal thread can't raise to the caller. A renewal that fails for any reason but a refusal is logged and tried
+again a second later. The lock's S3 client has its own timeouts, a twentieth of the lease and between one and five
+seconds, and sends a request twice at most, so one hanging call doesn't use up the lease.
+
+Permissions
+-----------
+
+* ``s3:GetObject``, ``s3:PutObject`` and ``s3:DeleteObject`` on the lock's key.
+* ``s3:ListBucket`` on the bucket. Without it S3 answers 403, not 404, for a lock that isn't there, and the caller
+  can't tell a free lock from a missing permission.
+
+Versioned buckets
+-----------------
+
+In a versioned bucket every renewal leaves a version, and every release a delete marker. Give the locks' prefix a
+lifecycle rule that expires noncurrent versions and removes expired delete markers.
+
+The log
+-------
+
+At ``INFO``: who took the lock and whether it was free or expired, and that it was released. At ``WARNING``: a
+renewal or a release that failed. At ``ERROR``: the lock was lost, and why.
+
+The DynamoDB lock
+=================
+
+.. code-block:: python
+
+    from infrahouse_core.aws.dynamodb import DynamoDBTable
+
+    table = DynamoDBTable("my-locks", region="us-east-1")
+    with table.lock("deploy-service", timeout=60, ttl=600):
+        run_deployment()
+
+The lock is an item in the table, written with a condition: the item doesn't exist, or its ``expires_at`` is in the
+past. Not getting it within ``timeout`` raises ``RuntimeError``. The table needs a string partition key,
+``ResourceId`` by default.
