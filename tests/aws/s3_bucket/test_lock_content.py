@@ -51,8 +51,18 @@ HOSTILE = {
     "no process ID": json.dumps({"holder": "id", "host": "builder-1"}).encode(),
     "empty host": json.dumps({"holder": "id", "host": "", "pid": 4242}).encode(),
 }
-#: A message names a holder in a few hundred characters at most, whatever is at the key.
-LONGEST_MESSAGE = 600
+
+
+class Shown:
+    """What an error message or a log record may show of the object at the lock's key."""
+
+    #: A message names a holder in a few hundred characters at most, whatever is at the key.
+    LONGEST = 600
+
+    @classmethod
+    def is_one_line(cls, message: str) -> bool:
+        """Whether a message is one line of printable ASCII, of a length that a log can take."""
+        return message.isascii() and message.isprintable() and len(message) <= cls.LONGEST
 
 
 @pytest.fixture(params=list(HOSTILE), name="hostile")
@@ -74,11 +84,6 @@ def _as_python_3_11(monkeypatch) -> None:
         return json.loads(content)
 
     monkeypatch.setattr(s3_lock, "json", SimpleNamespace(loads=loads, dumps=json.dumps))
-
-
-def one_line(message: str) -> bool:
-    """Whether a message is one line of printable ASCII, of a length that a log can take."""
-    return message.isascii() and message.isprintable() and len(message) <= LONGEST_MESSAGE
 
 
 def test_content_nested_too_deep_does_not_keep_a_lock_on_python_3_11(clock, s3, bucket_of, as_python_3_11):
@@ -131,7 +136,7 @@ def test_held_lock_replaced_by_content_that_cannot_be_read_is_lost_at_the_refusa
             with pytest.raises(IHS3LockLost):
                 held.check()
             clock.advance_to(started, LEASE)
-    assert lost.value.__cause__ is None and one_line(str(lost.value))
+    assert lost.value.__cause__ is None and Shown.is_one_line(str(lost.value))
     assert len(holder.made("put_object")) == 2 and holder.made("delete_object") == []
     assert s3.content(KEY) == content
     # The loss is the only thing to log: no renewal failed, and none was tried again.
@@ -213,7 +218,7 @@ def test_content_cannot_start_a_line_in_the_error_of_a_caller_that_waited(clock,
     with pytest.raises(IHS3LockTimeout) as failure:
         with bucket_of(s3.client()).lock(KEY, timeout=0, lease=LEASE):
             pytest.fail("the lock is held")
-    assert one_line(str(failure.value)), str(failure.value)
+    assert Shown.is_one_line(str(failure.value)), str(failure.value)
     assert "held by b'" in str(failure.value)
 
 
@@ -225,7 +230,7 @@ def test_content_cannot_start_a_line_in_the_log_of_a_takeover(clock, s3, bucket_
     with bucket_of(s3.client()).lock(KEY, timeout=0, lease=LEASE):
         pass
     assert len(caplog.messages) == 2 and "it was expired, written 16 s ago by b'" in caplog.messages[0]
-    assert all(one_line(message) for message in caplog.messages), caplog.messages
+    assert all(Shown.is_one_line(message) for message in caplog.messages), caplog.messages
 
 
 def test_content_cannot_start_a_line_when_a_renewal_is_refused(clock, s3, bucket_of, caplog, hostile):
@@ -241,9 +246,9 @@ def test_content_cannot_start_a_line_when_a_renewal_is_refused(clock, s3, bucket
             s3.client().put_object(Bucket=BUCKET, Key=KEY, Body=hostile)
             clock.advance_to(started, INTERVAL)
             assert held.lost
-    assert one_line(str(lost.value)), str(lost.value)
+    assert Shown.is_one_line(str(lost.value)), str(lost.value)
     assert logging.ERROR in [record.levelno for record in caplog.records]
-    assert all(one_line(message) for message in caplog.messages), caplog.messages
+    assert all(Shown.is_one_line(message) for message in caplog.messages), caplog.messages
     assert s3.content(KEY) == hostile
 
 
@@ -261,9 +266,9 @@ def test_content_cannot_start_a_line_when_the_release_finds_it(clock, s3, bucket
             s3.client().put_object(Bucket=BUCKET, Key=KEY, Body=hostile)
             clock.advance_to(started, 2)
             assert not held.lost
-    assert one_line(str(lost.value)), str(lost.value)
+    assert Shown.is_one_line(str(lost.value)), str(lost.value)
     assert {logging.WARNING, logging.ERROR} <= {record.levelno for record in caplog.records}
-    assert all(one_line(message) for message in caplog.messages), caplog.messages
+    assert all(Shown.is_one_line(message) for message in caplog.messages), caplog.messages
     assert holder.made("delete_object") == [] and s3.content(KEY) == hostile
 
 
@@ -284,5 +289,5 @@ def test_content_cannot_start_a_line_when_the_release_finds_it_after_the_lease(c
     assert not held.lost
     over = [message for message in caplog.messages if "was over when its release looked at it" in message]
     assert len(over) == 1 and "it was another holder's, b'" in over[0]
-    assert all(one_line(message) for message in caplog.messages), caplog.messages
+    assert all(Shown.is_one_line(message) for message in caplog.messages), caplog.messages
     assert holder.made("delete_object") == [] and s3.content(KEY) == hostile
