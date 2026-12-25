@@ -732,7 +732,9 @@ def test_lost_lock_stays_lost_and_is_never_written_again(clock, s3, bucket_of):
                 clock.advance(1)
                 assert held.lost
             assert len(s3.written) == written == 1
-            assert all(not thread.is_alive() for thread in clock.threads)
+            # Ended, as the timeline saw it: nobody has joined these threads yet, so the system may not be done
+            # with them.
+            assert all(thread.ended for thread in clock.threads)
     # The lock was still this holder's in S3, so the end of the block deleted it.
     assert s3.content(KEY) is None
 
