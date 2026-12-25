@@ -40,7 +40,10 @@ name resolution isn't under them, and a server that answers a byte at a time nev
 a thread of its own, and the renewal thread stops waiting for it when its share of the lease is over
 (:data:`_RENEWAL_BUDGET_SHARE`) and tries again. The call that was given up can't be interrupted. While the lock
 is held, that does no harm: if it still reaches S3, it is a write on a version that a later write replaced, which S3
-refuses, or it is the write the next try finds there. After the lock it would: if the release failed, the version
+refuses, or it is the write the next try finds there. What it learns still counts: when S3 tells it, within the
+lease, that the lock is gone or another holder's, the call itself records the loss, though nobody waits for it any
+more. After the lock,
+a call that is still out would do harm: if the release failed, the version
 it is conditional on would still be there, and it would write the lock again. So the release waits for every such
 call to end before it looks at the lock and deletes it.
 """
@@ -221,6 +224,15 @@ class _Version:
     def holder(self) -> str:
         """What the content says about who wrote it, for a log or an error message."""
         return self.content.decode("utf-8", errors="replace").strip()
+
+    @property
+    def holder_id(self) -> Optional[str]:
+        """The random ID its holder wrote into it, or ``None`` when the content doesn't say."""
+        try:
+            holder_id = json.loads(self.content).get("holder")
+        except (ValueError, AttributeError):
+            return None
+        return holder_id if isinstance(holder_id, str) else None
 
     @property
     def lease(self) -> float:
@@ -578,10 +590,17 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         now = parsedate_to_datetime(answer["ResponseMetadata"]["HTTPHeaders"]["date"])
         return _Version(etag=answer["ETag"], content=content, age=(now - answer["LastModified"]).total_seconds())
 
-    def _lose(self, reason: str, cause: Optional[Exception] = None) -> None:
-        """Take the lock for lost, for good. Only the first reason counts."""
+    def _lose(self, reason: str, cause: Optional[Exception] = None, within_lease: bool = False) -> None:
+        """
+        Take the lock for lost, for good. Only the first reason counts.
+
+        :param reason: Why, for the error and the log.
+        :param cause: The error that kept the lock from being renewed, if one did.
+        :param within_lease: Do nothing unless the holder's lease is still running. A lock that is gone or another
+            holder's while it runs was lost; after it, another caller may have it, and that is no loss.
+        """
         with self._state:
-            first = self._lost is None
+            first = self._lost is None and not (within_lease and monotonic() >= self._expires)
             if first:
                 self._lost = reason
                 self._cause = cause
@@ -610,21 +629,20 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         it.
 
         :raise TimeoutError: If the write got no answer in that time. It is given up, and the next try sends it
-            again. The call is kept for the release, which waits for it.
+            again. The call is kept for the release, which waits for it, and it still records a loss that it learns
+            of.
         """
         if self._settled:
             self._begin_write()
         content, last_etag = self._content, self._etag
-        call = _Call(lambda: self._write(content, IfMatch=last_etag), f"s3-lock-call:{self._key}")
+        call = _Call(lambda: self._try_renewal(content, last_etag), f"s3-lock-call:{self._key}")
         try:
-            etag, seen = call.result(self._renewal_budget)
+            etag = call.result(self._renewal_budget)
         finally:
             if call.running:
                 self._given_up.append(call)
         self._settled = True
         if etag is None:
-            whose = "the lock is gone" if seen is None else f"it is another holder's now, {seen.holder}"
-            self._lose(f"S3 refused its renewal: {whose}")
             return
         with self._state:
             self._etag = etag
@@ -663,6 +681,30 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
             self._etag = etag
             self._expires = self._sent + self._lease - self._margin
         return how, seen
+
+    def _try_renewal(self, content: bytes, last_etag: str) -> Optional[str]:
+        """
+        One try at a renewal: the write, on the holder's last version. It runs in the try's own thread.
+
+        When S3 says that the lock is gone, or another holder's, the lock is lost, and this records it right here:
+        the renewal thread may have stopped waiting for this call, and then nobody else would. That holds while the
+        holder's lease still runs, also when the block is over and its release is waiting for this call. An answer
+        that comes after the lease records nothing: by then another caller may have the lock, and that is no loss.
+
+        A refusal that finds another write of this holder's is none: this call was given up, its write was sent
+        again, and that one or a later one is the lock now.
+
+        :param content: The write's content.
+        :param last_etag: The version it replaces.
+        :return: The write's ETag, or ``None`` when S3 refused it.
+        """
+        etag, seen = self._write(content, IfMatch=last_etag)
+        if etag is None:
+            if seen is None:
+                self._lose("S3 refused its renewal: the lock is gone", within_lease=True)
+            elif seen.holder_id != self._holder:
+                self._lose(f"S3 refused its renewal: it is another holder's now, {seen.holder}", within_lease=True)
+        return etag
 
     def _waited_for_next_try(self, deadline: float, conflict: Optional[ClientError]) -> bool:
         """
