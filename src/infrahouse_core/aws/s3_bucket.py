@@ -106,7 +106,8 @@ class S3Bucket(AWSResource):
         :param key: The lock's whole key in the bucket, e.g. ``locks/my-resource``. The key is the lock's alone: an
             object there that wasn't written for a lease is taken for an expired lock and replaced, whatever its
             content is. The content is never trusted: none of it makes a call raise, and an error message or a
-            log record shows it only as its ``repr()``.
+            log record names what is there in one line of printable ASCII: by the host, process ID and ID that a
+            lock writes, or else by the ``repr()`` of the content.
         :param timeout: How long to try to take the lock, in seconds. ``0`` tries once and doesn't wait. No try
             starts after the timeout.
         :param lease: How long the lock outlives a holder that died, in seconds, from
