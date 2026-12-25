@@ -396,44 +396,66 @@ def test_lock_object_is_for_one_acquire_and_one_release(clock, s3):
 
 
 def test_session_and_region_hold_for_the_lock(s3):
-    """The lock's client comes from the bucket's session, in the bucket's region."""
+    """Both of the lock's clients come from the bucket's session, in the bucket's region."""
     session = FakeSession(s3.client())
     with S3Bucket(BUCKET, region="eu-west-1", session=session).lock(KEY, lease=LEASE):
         pass
-    assert len(session.asked) == 1
-    assert session.asked[0]["service_name"] == "s3" and session.asked[0]["region_name"] == "eu-west-1"
-    assert isinstance(session.asked[0]["config"], Config)
+    assert len(session.asked) == 2
+    for asked in session.asked:
+        assert asked["service_name"] == "s3" and asked["region_name"] == "eu-west-1"
+        assert isinstance(asked["config"], Config)
 
 
 def test_role_arn_and_region_hold_for_the_lock(s3, monkeypatch):
-    """Without a session, the lock's client assumes the bucket's role, in the bucket's region."""
+    """Without a session, both of the lock's clients assume the bucket's role, in the bucket's region."""
     asked = []
+    client = s3.client()
 
     def get_client(service_name, **arguments):
         asked.append({"service_name": service_name, **arguments})
-        return s3.client()
+        return client
 
     monkeypatch.setattr("infrahouse_core.aws.s3_lock.get_client", get_client)
     role_arn = "arn:aws:iam::123456789012:role/lock-user"
     with S3Bucket(BUCKET, region="eu-west-1", role_arn=role_arn).lock(KEY, lease=LEASE):
         pass
-    assert len(asked) == 1
-    assert asked[0]["service_name"] == "s3" and asked[0]["region"] == "eu-west-1" and asked[0]["role_arn"] == role_arn
-    assert isinstance(asked[0]["config"], Config)
+    assert len(asked) == 2
+    for one in asked:
+        assert one["service_name"] == "s3" and one["region"] == "eu-west-1" and one["role_arn"] == role_arn
+        assert isinstance(one["config"], Config)
 
 
 @pytest.mark.parametrize("lease, call_timeout", [(15, 1), (20, 1), (60, 3), (100, 5), (3600, 5)])
-def test_locks_client_has_timeouts_that_follow_the_lease(s3, lease, call_timeout):
+def test_locks_clients_have_timeouts_that_follow_the_lease(s3, lease, call_timeout):
     """
-    The lock's client waits for a connection, and for data, a twentieth of the lease, between 1 s and 5 s, not
-    botocore's 60 s, and sends a request twice at most. That doesn't bound a call: the renewal's own budget does.
+    The lock's clients wait for a connection, and for data, a twentieth of the lease, between 1 s and 5 s, not
+    botocore's 60 s. One sends a request twice at most; the other, for the create, once. That doesn't bound a
+    call: the renewal's own budget does.
     """
     session = FakeSession(s3.client())
     with S3Bucket(BUCKET, session=session).lock(KEY, lease=lease):
         pass
-    config = session.asked[0]["config"]
-    assert config.connect_timeout == call_timeout and config.read_timeout == call_timeout
-    assert config.retries == {"total_max_attempts": 2, "mode": "standard"}
+    configs = [asked["config"] for asked in session.asked]
+    assert all(config.connect_timeout == call_timeout and config.read_timeout == call_timeout for config in configs)
+    assert sorted(config.retries["total_max_attempts"] for config in configs) == [1, 2]
+    assert all(config.retries["mode"] == "standard" for config in configs)
+
+
+def test_create_is_sent_once_and_everything_else_may_be_sent_again(clock, s3):
+    """
+    Every create goes through the client that sends a request once, so no copy of a create is ever under way.
+    The look, the takeover, the renewals and the delete go through the other client.
+    """
+    sent_once, others = s3.client(), s3.client()
+    s3.leave_a_lock(KEY)
+    bucket = S3Bucket(BUCKET, session=FakeSession(others, sent_once=sent_once))
+    with bucket.lock(KEY, timeout=LEASE + 1, lease=LEASE) as held:
+        clock.advance(LEASE)
+        assert not held.lost
+    assert len(sent_once.calls) == LEASE + 2
+    assert all(call.operation == "put_object" and call.arguments["IfNoneMatch"] == "*" for call in sent_once.calls)
+    assert all("IfNoneMatch" not in call.arguments for call in others.calls)
+    assert {call.operation for call in others.calls} == {"get_object", "put_object", "delete_object"}
 
 
 def test_log_says_who_took_the_lock_how_and_that_it_was_released(clock, s3, bucket_of, monkeypatch, caplog):

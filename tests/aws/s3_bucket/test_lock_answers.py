@@ -19,11 +19,24 @@ GIVEN_UP_AFTER = 13
 # --- A lost answer: S3 took the write, the answer never arrived, and the same request, sent again, is refused. ---
 
 
-def test_lost_answer_when_taking(clock, s3, bucket_of):
-    """S3 created the lock and refuses the same request sent again: the lock is the caller's, not somebody else's."""
+@pytest.mark.parametrize(
+    "unclear",
+    [
+        Errors.read_timeout(),
+        FakeS3.error("InternalError", 500, "PutObject"),
+        FakeS3.error("SlowDown", 503, "PutObject"),
+    ],
+    ids=["no answer", "500", "503"],
+)
+def test_lost_answer_when_taking(clock, s3, bucket_of, unclear):
+    """
+    S3 created the lock, but the caller got no answer, or a failure of S3's own. The create is sent once, so
+    nothing tells it more. A look does: this write is the lock, so the lock is the caller's, not somebody else's.
+    """
     holder = s3.client()
-    holder.faults = [Fault("put_object", answer="again")]
+    holder.faults = [Fault("put_object", answer=unclear)]
     with bucket_of(holder).lock(KEY, timeout=0, lease=LEASE) as held:
+        assert [call.operation for call in holder.calls] == ["put_object", "get_object"]
         assert len(s3.written) == 1 and json.loads(s3.written[0])["write"] == 1
         clock.advance(LEASE)
         # The renewals go on with the ETag of the version that S3 had taken.
@@ -31,6 +44,42 @@ def test_lost_answer_when_taking(clock, s3, bucket_of):
         assert all(call.error is None for call in holder.made("put_object")[1:])
         assert not held.lost
     assert s3.content(KEY) is None
+
+
+@pytest.mark.parametrize(
+    "unclear",
+    [
+        Errors.read_timeout(),
+        FakeS3.error("InternalError", 500, "PutObject"),
+        FakeS3.error("SlowDown", 503, "PutObject"),
+    ],
+    ids=["no answer", "500", "503"],
+)
+def test_create_with_an_unclear_answer_that_s3_did_not_take_is_raised(clock, s3, bucket_of, unclear):
+    """
+    The same answers, and S3 didn't take the create: the look finds no lock. The lock isn't the caller's, and since
+    the request may still arrive, the caller doesn't try another. The error is raised as it is.
+    """
+    holder = s3.client()
+    holder.faults = [Fault("put_object", lands=False, answer=unclear)]
+    with pytest.raises(type(unclear)) as failure:
+        with bucket_of(holder).lock(KEY, timeout=30, lease=LEASE):
+            pytest.fail("the block must not run")
+    assert failure.value is unclear
+    assert [call.operation for call in holder.calls] == ["put_object", "get_object"]
+    assert clock.sleeps == [] and clock.threads == [] and s3.content(KEY) is None
+
+
+def test_create_with_an_unclear_answer_does_not_take_another_holders_lock_for_its_own(clock, s3, bucket_of):
+    """There was no answer to the create, and the look finds another holder's lock: the error is raised."""
+    s3.leave_a_lock(KEY)
+    holder = s3.client()
+    unclear = Errors.read_timeout()
+    holder.faults = [Fault("put_object", lands=False, answer=unclear)]
+    with pytest.raises(ReadTimeoutError) as failure:
+        with bucket_of(holder).lock(KEY, timeout=30, lease=LEASE):
+            pytest.fail("the block must not run")
+    assert failure.value is unclear and s3.content(KEY) == b"a holder that died\n"
 
 
 def test_lost_answer_when_taking_over(clock, s3, bucket_of):
@@ -471,7 +520,8 @@ def test_unreachable_s3_is_not_a_busy_lock(clock, s3, bucket_of):
     with pytest.raises(EndpointConnectionError):
         with bucket_of(holder).lock(KEY, timeout=300, lease=LEASE):
             pytest.fail("the block must not run")
-    assert len(holder.calls) == 1 and clock.sleeps == []
+    # The create, and the look that would have said whether S3 took it after all.
+    assert [call.operation for call in holder.calls] == ["put_object", "get_object"] and clock.sleeps == []
 
 
 def test_missing_bucket_is_not_a_busy_lock(clock, s3, bucket_of):

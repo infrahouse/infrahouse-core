@@ -296,9 +296,6 @@ class Fault:  # pylint: disable=too-many-instance-attributes
     :param before: Seconds the request takes to reach S3.
     :param after: Seconds between S3 getting the request and the caller getting the answer.
     :param then: Called once the caller has the answer, before the call returns or raises.
-    :param retries: How many times botocore says it sent the request again, in a normal answer. A copy of the
-        request may then still be under way: the test delivers it itself, or doesn't. ``None`` leaves the count out
-        of the answer.
     """
 
     operation: str
@@ -307,7 +304,6 @@ class Fault:  # pylint: disable=too-many-instance-attributes
     before: float = 0.0
     after: float = 0.0
     then: Optional[Callable[[], None]] = None
-    retries: Optional[int] = 0
 
 
 @dataclass
@@ -531,8 +527,6 @@ class FakeS3Client:
         assert fault.lands, "a request that never reaches S3 has no normal answer"
         if isinstance(answer, Exception):
             raise answer
-        if fault.retries is not None:
-            answer["ResponseMetadata"]["RetryAttempts"] = fault.retries
         return answer
 
     def _next_fault(self, operation: str) -> Fault:
@@ -566,19 +560,24 @@ class FakeS3Client:
 
 class FakeSession:
     """
-    A boto3 session whose S3 client is a :class:`FakeS3Client`. It records how the client was asked for.
+    A boto3 session whose S3 clients are :class:`FakeS3Client` objects. It records how each client was asked for.
 
     :param client: The client to hand out.
+    :param sent_once: The client to hand out when the config asks for one attempt, as the lock's client for the
+        create does. Without it, ``client`` is handed out for that too.
     """
 
-    def __init__(self, client: FakeS3Client) -> None:
+    def __init__(self, client: FakeS3Client, sent_once: Optional[FakeS3Client] = None) -> None:
         self._client = client
+        self._sent_once = sent_once or client
         self.asked: List[Dict[str, Any]] = []
 
     def client(self, service_name: str, **arguments: Any) -> FakeS3Client:
         """``Session.client()``."""
         self.asked.append({"service_name": service_name, **arguments})
-        return self._client
+        config = arguments.get("config")
+        once = config is not None and config.retries["total_max_attempts"] == 1
+        return self._sent_once if once else self._client
 
 
 class Errors:

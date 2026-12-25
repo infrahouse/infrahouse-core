@@ -35,15 +35,17 @@ followed by a look: if the lock's content is this holder's latest write, the wri
 isn't known keeps its content and its start time until it is. A 404 needs no look: there is no lock, which no lost
 answer explains, so a renewal answered with it has lost the lock at once.
 
-**A copy of the create.** botocore sends a request again when the first try times out, and can get the answer to the
-second while the first is still under way. For a renewal that copy does no harm: it is conditional on a version
+**The create is sent once.** botocore sends a request again when a try times out, and can get the answer to the
+second while the first is still under way. For a renewal such a copy does no harm: it is conditional on a version
 that is gone once either of them landed. A copy of the create is conditional only on there being no lock. Should the
-lock be deleted, it would make it again, with the same content and so the same ETag as the holder's version, and
-the holder's next renewal would go through as if nothing had happened. So when S3's answer to the create says that
-it was sent more than once, the lock isn't taken yet: the caller first replaces the create's version with a second
-write, conditional on it, and enters its block only when S3 has taken that one. Whatever a copy did before then, it
-did before the block. From then on a copy that comes back makes an *earlier* write of the holder's, which the next
-renewal finds and takes for what it is, a lock that was gone in between.
+lock be deleted, it would make it again, with the same content and so the same ETag as the holder's first version,
+and with a copy of a later write on top of it, any version the holder has. The holder's next renewal would go
+through, and it would never learn that another caller had the lock in between. So the create goes through a client
+of its own that sends a request once. When the answer leaves open what became of it, a timeout or a failure of
+S3's own, a look settles it: the lock is taken only if this very write is there, and then nothing of it is still
+under way. Otherwise the error is raised, and the block isn't entered. Should a write of this holder's come back all
+the same, a renewal that finds an *earlier* one than its own takes it for what it is: a lock that was gone in
+between.
 
 **A call that doesn't end.** botocore's timeouts are for a connection and for each wait for data, not for a call:
 name resolution isn't under them, and a server that answers a byte at a time never trips them. So a renewal runs in
@@ -78,7 +80,7 @@ from typing import Callable, Generic, List, Optional, Tuple, TypeVar
 from boto3 import Session
 from botocore.client import BaseClient
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from infrahouse_core.aws import get_client
 from infrahouse_core.aws.exceptions import IHS3LockLost, IHS3LockTimeout
@@ -125,8 +127,10 @@ _MARGIN_SHARE = 0.05
 _CALL_TIMEOUT_SHARE = 0.05
 _MIN_CALL_TIMEOUT = 1.0
 _MAX_CALL_TIMEOUT = 5.0
-#: The lock's client sends a request that failed once more, so that one error of S3's doesn't fail a caller.
+#: The lock's client sends a request that failed once more, so that one error of S3's doesn't fail a caller. The
+#: create is the exception: see the module's docstring.
 _CALL_ATTEMPTS = 2
+_CREATE_ATTEMPTS = 1
 
 #: A lock is far smaller. No more than this is read of whatever is at the lock's key.
 _MAX_CONTENT = 1024
@@ -271,8 +275,6 @@ class _Written:
     etag: Optional[str]
     #: What a look found in the write's place, after S3 refused it with 412. ``None`` for no lock.
     seen: Optional[_Version] = None
-    #: Whether the SDK sent the request more than once before S3 took it: a copy of it may still be under way.
-    sent_again: bool = False
 
 
 class S3Lock:  # pylint: disable=too-many-instance-attributes
@@ -313,6 +315,7 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         self._role_arn = role_arn
         self._session = session
         self._client_instance: Optional[BaseClient] = None
+        self._create_client_instance: Optional[BaseClient] = None
         self._holder = uuid.uuid4().hex
         self._host = socket.gethostname()
         self._pid = os.getpid()
@@ -470,18 +473,15 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
     def _client(self) -> BaseClient:
         """The lock's own S3 client: short timeouts, and the bucket's region, role and session."""
         if self._client_instance is None:
-            call_timeout = min(_MAX_CALL_TIMEOUT, max(_MIN_CALL_TIMEOUT, self._lease * _CALL_TIMEOUT_SHARE))
-            config = Config(
-                connect_timeout=call_timeout,
-                read_timeout=call_timeout,
-                retries={"total_max_attempts": _CALL_ATTEMPTS, "mode": "standard"},
-            )
-            if self._session is not None:
-                self._client_instance = self._session.client("s3", region_name=self._region, config=config)
-            else:
-                self._client_instance = get_client("s3", region=self._region, role_arn=self._role_arn, config=config)
-            LOG.debug("Created the S3 client of the lock %s in %s region", self, self._client_instance.meta.region_name)
+            self._client_instance = self._new_client(_CALL_ATTEMPTS)
         return self._client_instance
+
+    @property
+    def _create_client(self) -> BaseClient:
+        """The client for the create, which sends a request once: no copy of a create is ever under way."""
+        if self._create_client_instance is None:
+            self._create_client_instance = self._new_client(_CREATE_ATTEMPTS)
+        return self._create_client_instance
 
     @property
     def _margin(self) -> float:
@@ -521,6 +521,46 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         )
         self._sent = monotonic()
         self._settled = False
+
+    def _create(self) -> _Written:
+        """
+        Create the lock, with a request that is sent once.
+
+        When there is no answer, or S3 answers with a failure of its own, S3 may have taken the request all the
+        same. A look settles it: if this write is the lock, the lock is created, and no copy of the request is
+        left that could create it again later. If it isn't, the error is raised as it is. The request may then
+        still arrive, and leave a lock that nobody holds until its lease is over.
+
+        :return: The write's ETag, or no ETag and what a look found when S3 answered that there is a lock.
+        :raise ClientError: For every other answer of S3's, e.g. 403, and for a failure of S3's own after which
+            this write isn't the lock.
+        :raise BotoCoreError: If there was no answer, and this write isn't the lock.
+        """
+        self._begin_write()
+        try:
+            answer = self._create_client.put_object(
+                Bucket=self._bucket_name,
+                Key=self._key,
+                Body=self._content,
+                ContentType="application/json",
+                IfNoneMatch="*",
+            )
+        except ClientError as error:
+            code = error.response["Error"]["Code"]
+            if code == _PRECONDITION_FAILED:
+                return _Written(None, self._look())
+            if error.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0) < 500:
+                raise
+            unanswered: Exception = error
+        except BotoCoreError as error:
+            unanswered = error
+        else:
+            return _Written(answer["ETag"])
+        seen = self._look()
+        if seen is None or seen.content != self._content:
+            raise unanswered
+        LOG.debug("S3 took the create of the lock %s though its answer was %r", self, unanswered)
+        return _Written(seen.etag)
 
     def _delete(self) -> None:
         """
@@ -649,6 +689,26 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
             )
         return lost or late
 
+    def _new_client(self, attempts: int) -> BaseClient:
+        """
+        Make an S3 client for the lock: short timeouts, and the bucket's region, role and session.
+
+        :param attempts: How many times the client sends a request that fails.
+        :return: The client.
+        """
+        call_timeout = min(_MAX_CALL_TIMEOUT, max(_MIN_CALL_TIMEOUT, self._lease * _CALL_TIMEOUT_SHARE))
+        config = Config(
+            connect_timeout=call_timeout,
+            read_timeout=call_timeout,
+            retries={"total_max_attempts": attempts, "mode": "standard"},
+        )
+        if self._session is not None:
+            client = self._session.client("s3", region_name=self._region, config=config)
+        else:
+            client = get_client("s3", region=self._region, role_arn=self._role_arn, config=config)
+        LOG.debug("Created an S3 client of the lock %s in %s region", self, client.meta.region_name)
+        return client
+
     def _renew(self) -> None:
         """
         Write the lock again, on the holder's own last version. A write whose outcome isn't known yet is sent again
@@ -690,22 +750,12 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         """
         Try once to take the lock: create it, or replace the version that expired.
 
-        A create that botocore sent more than once doesn't take the lock by itself: a copy of it may still be under
-        way, and could make the lock again later, with this very content and ETag. The caller then replaces the
-        create's version with a second write, conditional on it. Only when S3 has taken that write is the lock
-        taken, so the block never starts on a version that a copy could bring back.
-
         :return: How it was taken, ``"free"`` or ``"expired"``, with the expired version; or ``None`` with the
             version that holds it (``None`` when there was no lock at the last look or answer).
         """
-        self._begin_write()
-        written = self._write(self._content, IfNoneMatch="*")
+        written = self._create()
         how, seen = "free", written.seen
-        if written.etag is not None and written.sent_again:
-            self._begin_write()
-            written = self._write(self._content, IfMatch=written.etag)
-            seen = written.seen
-        elif written.etag is None and seen is not None and self._expired(seen):
+        if written.etag is None and seen is not None and self._expired(seen):
             self._begin_write()
             written = self._write(self._content, IfMatch=seen.etag)
             how = "expired"
@@ -789,8 +839,7 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
             if code != _PRECONDITION_FAILED:
                 raise
         else:
-            # botocore counts its retries in the answer. Without the count, assume there was one.
-            return _Written(answer["ETag"], sent_again=answer["ResponseMetadata"].get("RetryAttempts", 1) > 0)
+            return _Written(answer["ETag"])
         seen = self._look()
         if seen is not None and seen.content == content:
             LOG.debug("S3 refused a write of the lock %s that it had taken already", self)
