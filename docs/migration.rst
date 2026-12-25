@@ -96,6 +96,16 @@ After (infrahouse-core)::
     with table.lock("deploy-service", timeout=60, ttl=600):
         run_deployment()
 
+Without a DynamoDB table, an S3 bucket holds the lock, and the holder renews it for as long as the block runs::
+
+    from infrahouse_core.aws.s3_bucket import S3Bucket
+
+    bucket = S3Bucket("my-bucket", region="us-east-1")
+    with bucket.lock("locks/deploy-service", timeout=60, lease=60):
+        run_deployment()
+
+:doc:`locks` says when to use which, the permissions the S3 lock needs, and what it doesn't protect.
+
 Cross-account access
 --------------------
 

@@ -1,9 +1,19 @@
 import logging
 import uuid
+from typing import Callable, Iterator
 
 import boto3
 import pytest
 from botocore.exceptions import ClientError
+
+from infrahouse_core.aws.s3_bucket import S3Bucket
+from tests.aws.s3_bucket.fake_s3 import (
+    BUCKET,
+    FakeS3,
+    FakeS3Client,
+    FakeSession,
+    LockClock,
+)
 
 LOG = logging.getLogger()
 
@@ -41,3 +51,37 @@ def s3_bucket():
     # Cleanup
     s3.delete_bucket(Bucket=bucket_name)
     LOG.info("Deleted S3 bucket: %s", bucket_name)
+
+
+@pytest.fixture
+def clock(monkeypatch) -> Iterator[LockClock]:
+    """
+    The timeline of a lock test, in place of the lock module's clock, sleep, stop event and renewal thread.
+
+    When the test is over, every renewal thread it started must have ended.
+    """
+    timeline = LockClock()
+    monkeypatch.setattr("infrahouse_core.aws.s3_lock.monotonic", timeline.monotonic)
+    monkeypatch.setattr("infrahouse_core.aws.s3_lock.sleep", timeline.sleep)
+    monkeypatch.setattr("infrahouse_core.aws.s3_lock.Event", timeline.event_class)
+    monkeypatch.setattr("infrahouse_core.aws.s3_lock.Thread", timeline.thread_class)
+    yield timeline
+    left = [thread.name for thread in timeline.threads if not thread.ended]
+    timeline.shut_down()
+    assert not left, f"a renewal thread is left: {left}"
+
+
+@pytest.fixture
+def s3(clock) -> FakeS3:  # pylint: disable=redefined-outer-name
+    """An S3 in memory with one bucket, :data:`BUCKET`, that keeps no versions."""
+    return FakeS3(clock)
+
+
+@pytest.fixture
+def bucket_of() -> Callable[[FakeS3Client], S3Bucket]:
+    """Make the ``S3Bucket`` of one caller: its locks talk to S3 through the given client."""
+
+    def _bucket(client: FakeS3Client) -> S3Bucket:
+        return S3Bucket(BUCKET, session=FakeSession(client))
+
+    return _bucket
