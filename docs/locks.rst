@@ -129,8 +129,10 @@ botocore sends a request again when a try times out, and a copy of it can still 
 answered. A copy of a renewal can never land, since the version it replaces is gone. A copy of the create could: if
 the lock were deleted, it would make it again. So a refused renewal that finds an *earlier* write of this very
 holder has lost the lock, as one that finds another holder's has; only a later write of its own is harmless. And when
-S3's answer to the create says that it was sent more than once, the first renewal follows at once, so that such a
-copy can't bring back the very version the holder has.
+S3's answer to the create says that it was sent more than once, the lock isn't taken yet: the caller replaces the
+create's version with a second write, and its block starts only when S3 has taken that one. So a copy can never bring
+back the very version a block runs on, and whatever it did before then, it did before the block. If S3 refuses that
+second write, the caller goes on trying for the lock; an error of it is raised.
 
 The release waits for every call that was given up, before it looks at the lock and deletes it. A release can fail,
 and then the lock stays as it is, with the version such a call is conditional on: the call would write the lock again
