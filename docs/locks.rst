@@ -125,6 +125,13 @@ version that a later write replaced, and S3 refuses it, or it is the write that 
 learns still counts: if S3 tells it, while the lease still runs, that the lock is gone or another holder's, the lock
 is lost with that answer, though nobody waits for the call any more.
 
+botocore sends a request again when a try times out, and a copy of it can still be on its way when the other is
+answered. A copy of a renewal can never land, since the version it replaces is gone. A copy of the create could: if
+the lock were deleted, it would make it again. So a refused renewal that finds an *earlier* write of this very
+holder has lost the lock, as one that finds another holder's has; only a later write of its own is harmless. And when
+S3's answer to the create says that it was sent more than once, the first renewal follows at once, so that such a
+copy can't bring back the very version the holder has.
+
 The release waits for every call that was given up, before it looks at the lock and deletes it. A release can fail,
 and then the lock stays as it is, with the version such a call is conditional on: the call would write the lock again
 after the block. So the end of the block can take as long as botocore takes to end those calls. Nothing writes the

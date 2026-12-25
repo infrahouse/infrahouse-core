@@ -136,18 +136,22 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   and tries again. A call that was given up can't be interrupted. While the lock is held its write is on a version
   that a later write replaced, so S3 refuses it, or it is what the next try finds. The call itself (`_try_renewal`)
   records the loss when S3 tells it that the lock is gone or another holder's, since nobody may be waiting for it; a
-  refusal that finds another write of this holder's (the same ID in the content) is none, and an answer that comes
-  after the lease records nothing, since another caller may have the lock by then. The release waits for every such
-  call (`_Call.finish()`) before its look and delete: after a release that failed, the version would still be there
-  and the call would write the lock after the block. So no thread is left and nothing writes the lock after the block,
-  whether the release worked or not. Both errors are under `IHS3Exception`. The lock has its own client: timeouts of
-  lease / 20 within 1 to 5 s and two attempts, with the bucket's `region`, `role_arn` and `session`. `MIN_LEASE` is 15
-  s; a lease or a timeout that isn't a number is a `ValueError`. Tests: `tests/aws/s3_bucket/fake_s3.py` has `FakeS3`
-  (the conditions, MD5 ETags, its own clock) and `LockClock`, a timeline that runs the real renewal thread and its
-  calls at their timers, one thread at a time; the `clock` fixture puts it in place of `s3_lock`'s `monotonic`,
-  `sleep`, `Event` and `Thread`. `LockClock.suspend()` is a host that sleeps; `FakeS3.skip()` is time the host's clock
-  didn't count. `LockClock` knows its threads by an attribute, not by `threading.get_ident()`: Linux gives a new
-  thread the identifier of one that ended. No test waits in real time, and none calls AWS
+  refusal that finds a later write of this holder's (the same ID in the content, a higher `write`) is none, and an
+  answer that comes after the lease records nothing, since another caller may have the lock by then. A refusal that
+  finds an earlier write of this holder's is a loss: only a copy of a create that botocore sent twice can bring one
+  back, after the lock was gone, and another caller could have had it in between. A copy of the create has the
+  create's content and ETag, so when the answer to the create has `RetryAttempts` above 0, or no count, the first
+  renewal follows at once and the holder's version is no longer the create's. The release waits for every such call
+  (`_Call.finish()`) before its look and delete: after a release that failed, the version would still be there and the
+  call would write the lock after the block. So no thread is left and nothing writes the lock after the block, whether
+  the release worked or not. Both errors are under `IHS3Exception`. The lock has its own client: timeouts of lease /
+  20 within 1 to 5 s and two attempts, with the bucket's `region`, `role_arn` and `session`. `MIN_LEASE` is 15 s; a
+  lease or a timeout that isn't a number is a `ValueError`. Tests: `tests/aws/s3_bucket/fake_s3.py` has `FakeS3` (the
+  conditions, MD5 ETags, its own clock) and `LockClock`, a timeline that runs the real renewal thread and its calls at
+  their timers, one thread at a time; the `clock` fixture puts it in place of `s3_lock`'s `monotonic`, `sleep`,
+  `Event` and `Thread`. `LockClock.suspend()` is a host that sleeps; `FakeS3.skip()` is time the host's clock didn't
+  count. `LockClock` knows its threads by an attribute, not by `threading.get_ident()`: Linux gives a new thread the
+  identifier of one that ended. No test waits in real time, and none calls AWS
 - `efs_file_system.py` - `EFSFileSystem(file_system_id)`, the ID from a `file-system/fs-...` ARN. `delete()` goes in
   the order EFS requires: access points, then mount targets, then a poll (module-level `monotonic` / `sleep`, patched
   in tests) until no mount target is left, raising `IHEFSMountTargetsTimeout` with the ones still there, then the file
