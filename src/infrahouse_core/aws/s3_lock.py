@@ -13,7 +13,7 @@ counter), so no two versions share an ETag, even where the ETag is the MD5 of th
 - **Take over.** A lock that wasn't written for a whole lease is replaced with ``If-Match`` on the version whose age
   was read, so only one of many takers gets it, and none does if the holder renewed meanwhile. The lease is the
   holder's, which is in the lock's content, or the taker's own if that is longer: callers with different leases
-  never take a lock over before its holder gives it up.
+  never take a lock over before its holder gives it up. No lease is longer than :data:`MAX_LEASE`, a day.
 - **Release.** A look, then ``DeleteObject`` with ``If-Match``, so nobody deletes another holder's lock. A lock that
   is gone or another holder's at that look was lost.
 
@@ -55,10 +55,14 @@ a thread of its own, and the renewal thread stops waiting for it when its share 
 is held, that does no harm: if it still reaches S3, it is a write on a version that a later write replaced, which S3
 refuses, or it is the write the next try finds there. What it learns still counts: when S3 tells it, within the
 lease, that the lock is gone or another holder's, the call itself records the loss, though nobody waits for it any
-more. After the lock,
-a call that is still out would do harm: if the release failed, the version
-it is conditional on would still be there, and it would write the lock again. So the release waits for every such
-call to end before it looks at the lock and deletes it.
+more. After the lock, a call that is still out would do harm: if the release failed, the version it is conditional
+on would still be there, and it would write the lock again. So the release waits for every such call to end before
+it looks at the lock and deletes it.
+
+**What is at the key** is chosen by whoever wrote it, and anybody who may write the key can: a holder, or anything
+else. So the content is never trusted (:class:`_Version`). Content that can't be read as a lock's doesn't make a
+call raise: it is a lock that doesn't say its holder or its lease, judged by the caller's own lease and replaced
+after it. A lease above :data:`MAX_LEASE` counts as none, so no single write keeps the key for longer than a day.
 """
 
 from __future__ import annotations
@@ -92,6 +96,10 @@ LOG = getLogger(__name__)
 #: this one: about what one call to S3 takes at worst with the client's smallest timeouts. A lease of 15 s is renewed
 #: after 3.75 s and given up after 13 s, which leaves time for three renewals that get no answer and a fourth.
 MIN_LEASE = 15
+#: The largest lease, in seconds: a day. A larger one is refused as an argument, and a lock whose content says a
+#: larger one is judged like one that doesn't say its lease. So nothing that is written to the lock's key once
+#: keeps the lock for longer than a day.
+MAX_LEASE = 86400
 
 # S3's answers that aren't failures. Every other error is raised as it is.
 #: 412: the condition didn't hold. For ``If-None-Match: *`` the object exists; for ``If-Match`` it is another version
@@ -248,9 +256,13 @@ class _Version:
 
     @property
     def lease(self) -> float:
-        """The lease its holder wrote into it, in seconds, or 0 when the content doesn't say."""
+        """
+        The lease its holder wrote into it, in seconds, or 0 when the content doesn't say: also when it says one
+        that no holder can have, which is none, a number that isn't one, or more than :data:`MAX_LEASE`.
+        """
         lease = self._field("lease")
-        if isinstance(lease, bool) or not isinstance(lease, (int, float)) or not math.isfinite(lease):
+        # Compared, not converted: an integer can be too large for a float, and NaN compares false.
+        if isinstance(lease, bool) or not isinstance(lease, (int, float)) or not 0 < lease <= MAX_LEASE:
             return 0.0
         return float(lease)
 
@@ -261,10 +273,15 @@ class _Version:
         return write if isinstance(write, int) and not isinstance(write, bool) else None
 
     def _field(self, name: str) -> object:
-        """One field of the content, or ``None`` when the content isn't a lock's or doesn't have it."""
+        """
+        One field of the content, or ``None`` when the content isn't a lock's or doesn't have it. Content that can't
+        be read is content that isn't a lock's: no object at the key makes this raise.
+        """
         try:
             return json.loads(self.content).get(name)
-        except (ValueError, AttributeError):
+        except (ValueError, AttributeError, RecursionError):
+            # Not JSON, which includes bytes that are no text; JSON that is no object; or JSON nested deeper than
+            # the interpreter follows it, which before Python 3.12 is a RecursionError and no ValueError.
             return None
 
 
@@ -288,13 +305,15 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
     :param bucket_name: The bucket the lock is in.
     :param key: The lock's whole key in the bucket. The key is the lock's alone: an object there that wasn't written
         for a lease is taken for an expired lock and replaced.
-    :param lease: How long the lock outlives a holder that died, in seconds, at least :data:`MIN_LEASE`. A caller
-        that finds the lock held judges it by its holder's lease, or by its own if that is longer.
+    :param lease: How long the lock outlives a holder that died, in seconds, from :data:`MIN_LEASE` to
+        :data:`MAX_LEASE`. A caller that finds the lock held judges it by its holder's lease, or by its own if that
+        is longer.
     :param region: AWS region of the bucket.
     :param role_arn: IAM role to assume for the lock's S3 client. Ignored when ``session`` is given.
     :param session: A boto3 session to make the lock's S3 client from, instead of
         :func:`infrahouse_core.aws.get_client`.
-    :raise ValueError: If ``lease`` is too small to be renewed safely, or isn't a finite number.
+    :raise ValueError: If ``lease`` is too small to be renewed safely, more than :data:`MAX_LEASE`, or not a
+        number.
     """
 
     def __init__(  # pylint: disable=too-many-arguments
@@ -307,8 +326,12 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         role_arn: Optional[str] = None,
         session: Optional[Session] = None,
     ) -> None:
-        if isinstance(lease, bool) or not math.isfinite(lease) or lease < MIN_LEASE:
-            raise ValueError(f"lease must be a number of seconds, at least {MIN_LEASE} to be renewed safely: {lease}")
+        # Compared, not converted: an integer can be too large for a float, and NaN compares false.
+        if isinstance(lease, bool) or not MIN_LEASE <= lease <= MAX_LEASE:
+            raise ValueError(
+                f"lease must be a number of seconds, at least {MIN_LEASE} to be renewed safely"
+                f" and at most {MAX_LEASE}: {lease!r}"
+            )
         self._bucket_name = bucket_name
         self._key = key
         self._lease = lease
@@ -374,11 +397,16 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
 
         An error that is raised after S3 took the caller's write leaves that lock to its lease.
         """
-        if math.isnan(timeout) or timeout < 0:
-            raise ValueError(f"timeout must be a number of seconds, 0 or more: {timeout}")
+        # Compared, not converted, like the lease: NaN compares false, and infinity is a timeout.
+        if not 0 <= timeout <= math.inf:
+            raise ValueError(f"timeout must be a number of seconds, 0 or more: {timeout!r}")
         if self._etag is not None:
             raise RuntimeError(f"This S3Lock had the lock {self} before: make a new one to take it again")
-        deadline = monotonic() + timeout
+        try:
+            deadline = monotonic() + timeout
+        except OverflowError:
+            # An integer too large for a float: more seconds than the clock counts, so for as long as it takes.
+            deadline = math.inf
         while True:
             conflict = None
             try:
@@ -614,7 +642,8 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
     def _expired(self, seen: _Version) -> bool:
         """
         Whether a whole lease has passed, by S3's clock, since S3 took the write of this version: the lease its
-        holder wrote into it, or this caller's own if that is longer.
+        holder wrote into it, or this caller's own if that is longer. A version that doesn't say its lease, or says
+        one above :data:`MAX_LEASE`, is judged by the caller's own.
         """
         return seen.age - _S3_TIME_RESOLUTION >= max(self._lease, seen.lease)
 

@@ -14,7 +14,7 @@ from infrahouse_core.aws.exceptions import (
     IHS3LockTimeout,
 )
 from infrahouse_core.aws.s3_bucket import S3Bucket
-from infrahouse_core.aws.s3_lock import MIN_LEASE, S3Lock
+from infrahouse_core.aws.s3_lock import MAX_LEASE, MIN_LEASE, S3Lock
 from tests.aws.s3_bucket.fake_s3 import BUCKET, FakeSession, Fault, Race
 
 KEY = "locks/my-resource"
@@ -50,22 +50,29 @@ def test_takes_a_free_lock_and_releases_it(clock, s3, bucket_of, monkeypatch):
     lock.check()
 
 
-@pytest.mark.parametrize("lease", [MIN_LEASE - 0.1, 1, 0, -60, float("inf"), float("nan"), True])
-def test_lease_that_cannot_be_renewed_safely_is_refused(s3, bucket_of, lease):
+@pytest.mark.parametrize(
+    "lease",
+    [MIN_LEASE - 0.1, 1, 0, -60, MAX_LEASE + 0.5, MAX_LEASE + 1, 10**400, float("inf"), float("nan"), True],
+)
+def test_lease_outside_its_bounds_is_refused(s3, bucket_of, lease):
     """
-    A lease under MIN_LEASE is a ValueError, before any call to S3. So is one that isn't a finite number: with
-    infinity or NaN the holder would never give the lock up, while a taker would read no lease in it.
+    A lease under MIN_LEASE is a ValueError, before any call to S3: it can't be renewed safely. So is one over
+    MAX_LEASE, which a taker wouldn't wait for, and one that is no number: with NaN the holder would never give the
+    lock up. An integer that is too large for a float is refused like any other lease that is too long.
     """
     holder = s3.client()
-    with pytest.raises(ValueError, match=f"lease must be a number of seconds, at least {MIN_LEASE}"):
+    expected = f"lease must be a number of seconds, at least {MIN_LEASE} to be renewed safely and at most {MAX_LEASE}"
+    with pytest.raises(ValueError, match=expected):
         with bucket_of(holder).lock(KEY, lease=lease):
             pytest.fail("the block must not run")
     assert holder.calls == []
 
 
-def test_smallest_lease_is_accepted(s3, bucket_of):
-    """MIN_LEASE itself is a lease."""
-    with bucket_of(s3.client()).lock(KEY, lease=MIN_LEASE) as lock:
+@pytest.mark.parametrize("lease", [MIN_LEASE, MAX_LEASE])
+def test_smallest_and_largest_lease_are_accepted(s3, bucket_of, lease):
+    """MIN_LEASE and MAX_LEASE themselves are leases."""
+    with bucket_of(s3.client()).lock(KEY, lease=lease) as lock:
+        assert json.loads(s3.content(KEY))["lease"] == lease
         assert not lock.lost
 
 
@@ -79,13 +86,17 @@ def test_timeout_that_is_negative_or_not_a_number_is_refused(s3, bucket_of, time
     assert holder.calls == []
 
 
-def test_timeout_without_an_end_waits_until_the_lock_is_free(clock, s3, bucket_of):
-    """``timeout=float("inf")`` is a caller that waits for as long as it takes."""
+@pytest.mark.parametrize("timeout", [float("inf"), 10**400], ids=["infinity", "an integer too large for a float"])
+def test_timeout_without_an_end_waits_until_the_lock_is_free(clock, s3, bucket_of, timeout):
+    """
+    ``timeout=float("inf")`` is a caller that waits for as long as it takes. So is an integer of more seconds than a
+    float holds: it is no OverflowError.
+    """
     taker = s3.client()
     holding = ExitStack()
     holding.enter_context(bucket_of(s3.client()).lock(KEY, lease=LEASE))
     taker.faults = [Fault("put_object") for _ in range(99)] + [Fault("put_object", then=holding.close)]
-    with bucket_of(taker).lock(KEY, timeout=float("inf"), lease=LEASE) as taken:
+    with bucket_of(taker).lock(KEY, timeout=timeout, lease=LEASE) as taken:
         assert clock.sleeps == [1] * 100
         assert not taken.lost
 
@@ -218,8 +229,14 @@ def test_holder_with_a_longer_lease_is_not_taken_over_by_a_caller_with_a_shorter
 
 @pytest.mark.parametrize(
     "holders_lease, takers_lease, taken_over_after",
-    [(120, 15, 121), (15, 120, 121), (15.5, 15, 17), (15, 15.5, 17)],
-    ids=["holder's is longer", "taker's is longer", "holder's has a fraction", "taker's has a fraction"],
+    [(120, 15, 121), (15, 120, 121), (15.5, 15, 17), (15, 15.5, 17), (MAX_LEASE, 15, MAX_LEASE + 1)],
+    ids=[
+        "holder's is longer",
+        "taker's is longer",
+        "holder's has a fraction",
+        "taker's has a fraction",
+        "holder's is the largest there is",
+    ],
 )
 def test_dead_holders_lock_is_judged_by_the_longer_of_the_two_leases(
     clock, s3, bucket_of, holders_lease, takers_lease, taken_over_after
@@ -243,15 +260,43 @@ def test_dead_holders_lock_is_judged_by_the_longer_of_the_two_leases(
     "content",
     [
         b"not JSON\n",
+        b"\xff\xfe not text \x00",
         b"[60]\n",
+        b"[" * 1024,
         b'{"lease": "600"}\n',
         b'{"lease": true}\n',
         b'{"lease": Infinity}\n',
         b'{"lease": NaN}\n',
+        b'{"lease": 0}\n',
+        b'{"lease": -600}\n',
+        b'{"holder": "x", "lease": 1e308}\n',
+        b'{"holder": "x", "lease": ' + b"9" * 400 + b"}",
+        b'{"holder": "x", "lease": %d}\n' % (MAX_LEASE + 1),
+        b'{"holder": "x", "lease": %d.5}\n' % MAX_LEASE,
+    ],
+    ids=[
+        "not JSON",
+        "not text",
+        "not an object",
+        "1,024 brackets: nested deeper than Python 3.11 follows",
+        "lease is a string",
+        "lease is a boolean",
+        "lease is infinite",
+        "lease is NaN",
+        "lease is zero",
+        "lease is negative",
+        "lease is 1e308",
+        "lease is an integer too large for a float",
+        "lease is a second over the largest",
+        "lease is half a second over the largest",
     ],
 )
 def test_lock_that_does_not_say_its_lease_is_judged_by_the_callers_own(clock, s3, bucket_of, content):
-    """Content that gives no usable lease doesn't keep a lock: the caller's own lease decides."""
+    """
+    Content that gives no usable lease doesn't keep a lock: the caller's own lease decides. That goes for content
+    that can't be read at all, which raises nothing, and for a lease over MAX_LEASE, which no holder has: whatever
+    is written to the key once is replaced after a lease.
+    """
     s3.leave_a_lock(KEY, content)
     clock.advance(LEASE + 1)
     with bucket_of(s3.client()).lock(KEY, timeout=0, lease=LEASE) as taken:
