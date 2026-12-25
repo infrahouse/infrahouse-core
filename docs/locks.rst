@@ -116,7 +116,7 @@ Both lock errors are under :class:`~infrahouse_core.aws.exceptions.IHS3Exception
 The renewal thread can't raise to the caller. A renewal that fails for any reason but a refusal is logged and tried
 again a second later, whatever the error is, until the lock is lost; none is sent after that.
 
-One hanging call doesn't use up the lease. The lock's S3 client has its own timeouts, a twentieth of the lease and
+One hanging call doesn't use up the lease. The lock's S3 clients have their own timeouts, a twentieth of the lease and
 between one and five seconds, but botocore's timeouts are for a connection and for each wait for data, not for a
 call: name resolution isn't under them. So each renewal is a call in a thread of its own, and the renewal thread
 waits for it for an eighth of the lease, ten seconds at most, then gives it up and tries again. A call that was given
@@ -127,12 +127,12 @@ is lost with that answer, though nobody waits for the call any more.
 
 botocore sends a request again when a try times out, and a copy of it can still be on its way when the other is
 answered. A copy of a renewal can never land, since the version it replaces is gone. A copy of the create could: if
-the lock were deleted, it would make it again. So a refused renewal that finds an *earlier* write of this very
-holder has lost the lock, as one that finds another holder's has; only a later write of its own is harmless. And when
-S3's answer to the create says that it was sent more than once, the lock isn't taken yet: the caller replaces the
-create's version with a second write, and its block starts only when S3 has taken that one. So a copy can never bring
-back the very version a block runs on, and whatever it did before then, it did before the block. If S3 refuses that
-second write, the caller goes on trying for the lock; an error of it is raised.
+the lock were deleted, it would make it again, and a copy of a later write could then put any of the holder's
+versions on top of it. So the create is sent once, through a client of its own. When its answer leaves open what
+became of it, a timeout or a failure of S3's own, a look settles it: the lock is taken only if that very write is
+the lock. Otherwise the error is raised, and the block isn't entered. A refused renewal that finds an *earlier* write
+of this very holder has lost the lock all the same, as one that finds another holder's has; only a later write of
+its own is harmless.
 
 The release waits for every call that was given up, before it looks at the lock and deletes it. A release can fail,
 and then the lock stays as it is, with the version such a call is conditional on: the call would write the lock again
