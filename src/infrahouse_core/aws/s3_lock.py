@@ -40,8 +40,10 @@ second while the first is still under way. For a renewal that copy does no harm:
 that is gone once either of them landed. A copy of the create is conditional only on there being no lock. Should the
 lock be deleted, it would make it again, with the same content and so the same ETag as the holder's version, and
 the holder's next renewal would go through as if nothing had happened. So when S3's answer to the create says that
-it was sent more than once, the first renewal follows at once: from then on such a copy makes an *earlier* write of
-the holder's, which the next renewal finds and takes for what it is, a lock that was gone in between.
+it was sent more than once, the lock isn't taken yet: the caller first replaces the create's version with a second
+write, conditional on it, and enters its block only when S3 has taken that one. Whatever a copy did before then, it
+did before the block. From then on a copy that comes back makes an *earlier* write of the holder's, which the next
+renewal finds and takes for what it is, a lock that was gone in between.
 
 **A call that doesn't end.** botocore's timeouts are for a connection and for each wait for data, not for a call:
 name resolution isn't under them, and a server that answers a byte at a time never trips them. So a renewal runs in
@@ -332,8 +334,6 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         # The renewals that got no answer in time and are still out. Only the renewal thread adds to it, and the
         # release reads it once that thread has ended.
         self._given_up: List[_Call] = []
-        # Whether a copy of the create that took the lock may still be on its way to S3.
-        self._create_was_sent_again = False
 
     def __str__(self) -> str:
         return f"s3://{self._bucket_name}/{self._key}"
@@ -578,9 +578,7 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
 
     def _keep(self) -> None:
         """The renewal thread: write the lock again and again, until it is released or lost."""
-        # After a create of which a copy may be under way, the first renewal is due at once: see the module's
-        # docstring.
-        wait = 0.0 if self._create_was_sent_again else self._renewal_due_in()
+        wait = self._renewal_due_in()
         while not self._stop.wait(wait):
             if self.lost:
                 break
@@ -692,13 +690,22 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         """
         Try once to take the lock: create it, or replace the version that expired.
 
+        A create that botocore sent more than once doesn't take the lock by itself: a copy of it may still be under
+        way, and could make the lock again later, with this very content and ETag. The caller then replaces the
+        create's version with a second write, conditional on it. Only when S3 has taken that write is the lock
+        taken, so the block never starts on a version that a copy could bring back.
+
         :return: How it was taken, ``"free"`` or ``"expired"``, with the expired version; or ``None`` with the
-            version that holds it (``None`` when it was released between the write and the look).
+            version that holds it (``None`` when there was no lock at the last look or answer).
         """
         self._begin_write()
         written = self._write(self._content, IfNoneMatch="*")
         how, seen = "free", written.seen
-        if written.etag is None and seen is not None and self._expired(seen):
+        if written.etag is not None and written.sent_again:
+            self._begin_write()
+            written = self._write(self._content, IfMatch=written.etag)
+            seen = written.seen
+        elif written.etag is None and seen is not None and self._expired(seen):
             self._begin_write()
             written = self._write(self._content, IfMatch=seen.etag)
             how = "expired"
@@ -710,7 +717,6 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         with self._state:
             self._etag = written.etag
             self._expires = self._sent + self._lease - self._margin
-        self._create_was_sent_again = how == "free" and written.sent_again
         return how, seen
 
     def _try_renewal(self, content: bytes, number: int, last_etag: str) -> Optional[str]:
