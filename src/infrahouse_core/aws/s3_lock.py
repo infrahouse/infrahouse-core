@@ -41,9 +41,10 @@ that is gone once either of them landed. A copy of the create is conditional onl
 lock be deleted, it would make it again, with the same content and so the same ETag as the holder's first version,
 and with a copy of a later write on top of it, any version the holder has. The holder's next renewal would go
 through, and it would never learn that another caller had the lock in between. So the create goes through a client
-of its own that sends a request once. When the answer leaves open what became of it, a timeout or a failure of
-S3's own, a look settles it: the lock is taken only if this very write is there, and then nothing of it is still
-under way. Otherwise the error is raised, and the block isn't entered. Should a write of this holder's come back all
+of its own that sends a request once. When no answer comes, which leaves open what became of it, a look settles it:
+the lock is taken only if this very write is there, and then nothing of it is still under way. Otherwise the error
+is raised, and the block isn't entered. An answer of S3's, a failure of its own included, is raised as it is, with
+no look. Should a write of this holder's come back all
 the same, a renewal that finds an *earlier* one than its own takes it for what it is: a lock that was gone in
 between.
 
@@ -526,14 +527,17 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         """
         Create the lock, with a request that is sent once.
 
-        When there is no answer, or S3 answers with a failure of its own, S3 may have taken the request all the
-        same. A look settles it: if this write is the lock, the lock is created, and no copy of the request is
-        left that could create it again later. If it isn't, the error is raised as it is. The request may then
-        still arrive, and leave a lock that nobody holds until its lease is over.
+        When no answer comes, S3 may have taken the request all the same. A look settles it: if this write is the
+        lock, the lock is created, and no copy of the request is left that could create it again later. If it isn't,
+        the error is raised as it is. The request may then still arrive, and leave a lock that nobody holds until
+        its lease is over.
+
+        An answer of S3's is never settled that way. Only a 412 is about the lock; every other one, a failure of
+        S3's own included, is raised as it is, also when S3 took the write before it failed. That lock, too, goes
+        with its lease.
 
         :return: The write's ETag, or no ETag and what a look found when S3 answered that there is a lock.
-        :raise ClientError: For every other answer of S3's, e.g. 403, and for a failure of S3's own after which
-            this write isn't the lock.
+        :raise ClientError: For every answer of S3's but a 412, e.g. 403 or 500.
         :raise BotoCoreError: If there was no answer, and this write isn't the lock.
         """
         self._begin_write()
@@ -547,11 +551,9 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
             )
         except ClientError as error:
             code = error.response["Error"]["Code"]
-            if code == _PRECONDITION_FAILED:
-                return _Written(None, self._look())
-            if error.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0) < 500:
+            if code != _PRECONDITION_FAILED:
                 raise
-            unanswered: Exception = error
+            return _Written(None, self._look())
         except BotoCoreError as error:
             unanswered = error
         else:
@@ -559,7 +561,7 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         seen = self._look()
         if seen is None or seen.content != self._content:
             raise unanswered
-        LOG.debug("S3 took the create of the lock %s though its answer was %r", self, unanswered)
+        LOG.debug("S3 took the create of the lock %s, to which no answer came: %r", self, unanswered)
         return _Written(seen.etag)
 
     def _delete(self) -> None:

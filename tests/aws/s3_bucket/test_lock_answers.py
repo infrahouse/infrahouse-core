@@ -4,7 +4,12 @@ import json
 import logging
 
 import pytest
-from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
+from botocore.exceptions import (
+    ClientError,
+    ConnectionClosedError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
 
 from infrahouse_core.aws.exceptions import IHS3LockLost, IHS3LockTimeout
 from infrahouse_core.aws.s3_lock import MIN_LEASE
@@ -20,21 +25,17 @@ GIVEN_UP_AFTER = 13
 
 
 @pytest.mark.parametrize(
-    "unclear",
-    [
-        Errors.read_timeout(),
-        FakeS3.error("InternalError", 500, "PutObject"),
-        FakeS3.error("SlowDown", 503, "PutObject"),
-    ],
-    ids=["no answer", "500", "503"],
+    "no_answer",
+    [Errors.read_timeout(), ConnectionClosedError(endpoint_url="https://s3.test.invalid")],
+    ids=["read timeout", "connection closed"],
 )
-def test_lost_answer_when_taking(clock, s3, bucket_of, unclear):
+def test_lost_answer_when_taking(clock, s3, bucket_of, no_answer):
     """
-    S3 created the lock, but the caller got no answer, or a failure of S3's own. The create is sent once, so
-    nothing tells it more. A look does: this write is the lock, so the lock is the caller's, not somebody else's.
+    S3 created the lock, but no answer reached the caller. The create is sent once, so nothing tells it more. A look
+    does: this write is the lock, so the lock is the caller's, not somebody else's.
     """
     holder = s3.client()
-    holder.faults = [Fault("put_object", answer=unclear)]
+    holder.faults = [Fault("put_object", answer=no_answer)]
     with bucket_of(holder).lock(KEY, timeout=0, lease=LEASE) as held:
         assert [call.operation for call in holder.calls] == ["put_object", "get_object"]
         assert len(s3.written) == 1 and json.loads(s3.written[0])["write"] == 1
@@ -46,40 +47,62 @@ def test_lost_answer_when_taking(clock, s3, bucket_of, unclear):
     assert s3.content(KEY) is None
 
 
-@pytest.mark.parametrize(
-    "unclear",
-    [
-        Errors.read_timeout(),
-        FakeS3.error("InternalError", 500, "PutObject"),
-        FakeS3.error("SlowDown", 503, "PutObject"),
-    ],
-    ids=["no answer", "500", "503"],
-)
-def test_create_with_an_unclear_answer_that_s3_did_not_take_is_raised(clock, s3, bucket_of, unclear):
+def test_create_without_an_answer_that_s3_did_not_take_is_raised(clock, s3, bucket_of):
     """
-    The same answers, and S3 didn't take the create: the look finds no lock. The lock isn't the caller's, and since
-    the request may still arrive, the caller doesn't try another. The error is raised as it is.
+    No answer reached the caller, and S3 didn't take the create: the look finds no lock. The lock isn't the caller's,
+    and since the request may still arrive, the caller doesn't try another. The error is raised as it is.
     """
     holder = s3.client()
-    holder.faults = [Fault("put_object", lands=False, answer=unclear)]
-    with pytest.raises(type(unclear)) as failure:
+    no_answer = Errors.read_timeout()
+    holder.faults = [Fault("put_object", lands=False, answer=no_answer)]
+    with pytest.raises(ReadTimeoutError) as failure:
         with bucket_of(holder).lock(KEY, timeout=30, lease=LEASE):
             pytest.fail("the block must not run")
-    assert failure.value is unclear
+    assert failure.value is no_answer
     assert [call.operation for call in holder.calls] == ["put_object", "get_object"]
     assert clock.sleeps == [] and clock.threads == [] and s3.content(KEY) is None
 
 
-def test_create_with_an_unclear_answer_does_not_take_another_holders_lock_for_its_own(clock, s3, bucket_of):
+@pytest.mark.parametrize("code, status", [("InternalError", 500), ("SlowDown", 503)])
+@pytest.mark.parametrize("taken", [True, False], ids=["S3 took the write", "S3 didn't take it"])
+def test_failure_of_s3s_own_on_the_create_is_raised_as_it_is(clock, s3, bucket_of, code, status, taken):
+    """
+    S3 answers the create with a failure of its own, 500 or 503. That is an answer, and not one about the lock: it
+    is raised as it is, without a look, also when S3 took the write before it failed. The block isn't entered. The
+    lock that such a write leaves goes with its lease, and another caller then takes it over.
+    """
+    holder = s3.client()
+    failure_of_s3 = FakeS3.error(code, status, "PutObject")
+    holder.faults = [Fault("put_object", lands=taken, answer=failure_of_s3)]
+    with pytest.raises(ClientError) as failure:
+        with bucket_of(holder).lock(KEY, timeout=30, lease=LEASE):
+            pytest.fail("the block must not run")
+    assert failure.value is failure_of_s3
+    assert [call.operation for call in holder.calls] == ["put_object"]
+    assert clock.sleeps == [] and clock.threads == []
+    assert (s3.content(KEY) is not None) is taken
+
+    if taken:
+        clock.advance(LEASE)
+        with pytest.raises(IHS3LockTimeout):
+            with bucket_of(s3.client()).lock(KEY, timeout=0, lease=LEASE):
+                pytest.fail("the lease of the write that S3 took isn't over")
+        clock.advance(1)
+    with bucket_of(s3.client()).lock(KEY, timeout=0, lease=LEASE) as taken_over:
+        assert not taken_over.lost
+    assert s3.content(KEY) is None
+
+
+def test_create_without_an_answer_does_not_take_another_holders_lock_for_its_own(clock, s3, bucket_of):
     """There was no answer to the create, and the look finds another holder's lock: the error is raised."""
     s3.leave_a_lock(KEY)
     holder = s3.client()
-    unclear = Errors.read_timeout()
-    holder.faults = [Fault("put_object", lands=False, answer=unclear)]
+    no_answer = Errors.read_timeout()
+    holder.faults = [Fault("put_object", lands=False, answer=no_answer)]
     with pytest.raises(ReadTimeoutError) as failure:
         with bucket_of(holder).lock(KEY, timeout=30, lease=LEASE):
             pytest.fail("the block must not run")
-    assert failure.value is unclear and s3.content(KEY) == b"a holder that died\n"
+    assert failure.value is no_answer and s3.content(KEY) == b"a holder that died\n"
 
 
 def test_lost_answer_when_taking_over(clock, s3, bucket_of):
