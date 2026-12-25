@@ -128,9 +128,10 @@ is lost with that answer, though nobody waits for the call any more.
 botocore sends a request again when a try times out, and a copy of it can still be on its way when the other is
 answered. A copy of a renewal can never land, since the version it replaces is gone. A copy of the create could: if
 the lock were deleted, it would make it again, and a copy of a later write could then put any of the holder's
-versions on top of it. So the create is sent once, through a client of its own. When its answer leaves open what
-became of it, a timeout or a failure of S3's own, a look settles it: the lock is taken only if that very write is
-the lock. Otherwise the error is raised, and the block isn't entered. A refused renewal that finds an *earlier* write
+versions on top of it. So the create is sent once, through a client of its own. When no answer to it comes, which
+leaves open what became of it, a look settles it: the lock is taken only if that very write is the lock. Otherwise
+the error is raised, and the block isn't entered. An answer of S3's is raised as it is, a failure of its own
+included: only a 412 is about the lock. A refused renewal that finds an *earlier* write
 of this very holder has lost the lock all the same, as one that finds another holder's has; only a later write of
 its own is harmless.
 
