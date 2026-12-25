@@ -296,6 +296,9 @@ class Fault:  # pylint: disable=too-many-instance-attributes
     :param before: Seconds the request takes to reach S3.
     :param after: Seconds between S3 getting the request and the caller getting the answer.
     :param then: Called once the caller has the answer, before the call returns or raises.
+    :param retries: How many times botocore says it sent the request again, in a normal answer. A copy of the
+        request may then still be under way: the test delivers it itself, or doesn't. ``None`` leaves the count out
+        of the answer.
     """
 
     operation: str
@@ -304,6 +307,7 @@ class Fault:  # pylint: disable=too-many-instance-attributes
     before: float = 0.0
     after: float = 0.0
     then: Optional[Callable[[], None]] = None
+    retries: Optional[int] = 0
 
 
 @dataclass
@@ -527,6 +531,8 @@ class FakeS3Client:
         assert fault.lands, "a request that never reaches S3 has no normal answer"
         if isinstance(answer, Exception):
             raise answer
+        if fault.retries is not None:
+            answer["ResponseMetadata"]["RetryAttempts"] = fault.retries
         return answer
 
     def _next_fault(self, operation: str) -> Fault:

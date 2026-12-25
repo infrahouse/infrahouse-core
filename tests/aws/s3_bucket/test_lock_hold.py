@@ -283,6 +283,102 @@ def test_refusal_learnt_during_the_release_within_the_lease_loses_the_lock(clock
     assert holder.made("delete_object") == [] and not any(thread.is_alive() for thread in clock.threads)
 
 
+@pytest.mark.parametrize("retries", [1, None], ids=["sent twice", "no count in the answer"])
+def test_create_that_may_have_a_copy_under_way_is_renewed_at_once(clock, s3, bucket_of, retries):
+    """
+    S3's answer to the create says that botocore sent it twice, or doesn't say how often: a copy of it may still be
+    on its way. The first renewal follows at once, so that the lock's version is no longer the create's. The next
+    ones are due as always.
+    """
+    holder = s3.client()
+    holder.faults = [Fault("put_object", retries=retries)]
+    started = clock.monotonic()
+    with bucket_of(holder).lock(KEY, lease=LEASE) as held:
+        clock.advance(0)
+        assert [json.loads(body)["write"] for body in s3.written] == [1, 2]
+        clock.advance(LEASE)
+        assert [call.at - started for call in holder.made("put_object")] == [0, 0, 3.75, 7.5, 11.25, 15]
+        assert not held.lost
+    assert s3.content(KEY) is None
+
+
+def test_takeover_that_was_sent_twice_needs_no_renewal_at_once(clock, s3, bucket_of):
+    """A copy of a takeover is conditional on the version it replaced, which is gone: it can never land."""
+    s3.leave_a_lock(KEY)
+    clock.advance(LEASE + 1)
+    holder = s3.client()
+    holder.faults = [Fault("put_object"), Fault("put_object", retries=1)]
+    started = clock.monotonic()
+    with bucket_of(holder).lock(KEY, timeout=0, lease=LEASE) as held:
+        clock.advance(LEASE)
+        assert [call.at - started for call in holder.made("put_object")] == [0, 0, 3.75, 7.5, 11.25, 15]
+        assert [json.loads(body)["write"] for body in s3.written[1:]] == [2, 3, 4, 5, 6]
+        assert not held.lost
+
+
+def test_copy_of_the_create_that_comes_back_at_once_does_not_hide_a_lost_lock(clock, s3, bucket_of):
+    """
+    botocore sent the create twice, and a copy of it is still on its way when the lock is taken. At 1 s the lock is
+    deleted, and another caller takes it and releases it at 1.5 s. Then the copy arrives and creates the lock again,
+    with the content of the holder's first write and so with its ETag. Had that still been the holder's version,
+    its next renewal would have gone through. It isn't: the holder renewed right after the create. The renewal of
+    3.75 s is refused, finds its own earlier write, and the holder has lost the lock.
+    """
+    holder = s3.client()
+    holder.faults = [Fault("put_object", retries=1)]
+    started = clock.monotonic()
+    with pytest.raises(IHS3LockLost, match="the lock was gone, and is an earlier write of this holder's again"):
+        with bucket_of(holder).lock(KEY, lease=LEASE) as held:
+            first_write = holder.made("put_object")[0].arguments["Body"]
+            clock.advance_to(started, 1)
+            assert json.loads(s3.content(KEY))["write"] == 2
+            s3.client().delete_object(Bucket=BUCKET, Key=KEY)
+            with bucket_of(s3.client()).lock(KEY, timeout=0, lease=LEASE):
+                clock.advance_to(started, 1.5)
+            s3.client().put_object(Bucket=BUCKET, Key=KEY, Body=first_write, IfNoneMatch="*")
+            assert not held.lost
+
+            clock.advance_to(started, INTERVAL)
+            renewal = holder.made("put_object")[2]
+            assert renewal.arguments["IfMatch"] == s3.etag_of(s3.written[1])
+            assert renewal.error.response["Error"]["Code"] == "PreconditionFailed"
+            assert held.lost and s3.content(KEY) == first_write
+
+
+def test_earlier_write_of_the_holders_that_comes_back_does_not_hide_a_lost_lock(clock, s3, bucket_of):
+    """
+    A copy of the holder's create is held up on its way: botocore had sent the request twice, and the second was
+    answered first. The holder renews at 3.75 s. At 4 s the lock is deleted, and another caller takes it and
+    releases it at 4.5 s. Then the copy arrives and creates the lock again, as the holder's first write. The renewal
+    of 7.5 s is refused, and its look finds this holder's ID, on a write that is older than the one it replaces. That
+    is no continuation of its lock: another caller had it in between, so the holder has lost it.
+    """
+    holder = s3.client()
+    started = clock.monotonic()
+    with pytest.raises(IHS3LockLost, match="the lock was gone, and is an earlier write of this holder's again"):
+        with bucket_of(holder).lock(KEY, lease=LEASE) as held:
+            first_write = holder.made("put_object")[0].arguments["Body"]
+            clock.advance_to(started, 4)
+            assert json.loads(s3.content(KEY))["write"] == 2
+            s3.client().delete_object(Bucket=BUCKET, Key=KEY)
+            with bucket_of(s3.client()).lock(KEY, timeout=0, lease=LEASE):
+                clock.advance_to(started, 4.5)
+            s3.client().put_object(Bucket=BUCKET, Key=KEY, Body=first_write, IfNoneMatch="*")
+            assert not held.lost
+
+            clock.advance_to(started, 7.5)
+            renewal = holder.made("put_object")[2]
+            assert json.loads(renewal.arguments["Body"])["write"] == 3
+            assert renewal.error.response["Error"]["Code"] == "PreconditionFailed"
+            assert s3.content(KEY) == first_write
+            assert held.lost
+            with pytest.raises(IHS3LockLost):
+                held.check()
+            # The look of the release is slow: the block's end doesn't depend on it.
+            holder.faults = [Fault("get_object", after=10)]
+    assert len(holder.made("put_object")) == 3 and holder.made("delete_object") == []
+
+
 def test_given_up_renewal_that_arrives_after_its_write_was_replaced_is_harmless(clock, s3, bucket_of):
     """
     A renewal takes 20 s to reach S3 and is given up. Its write is sent again and the renewals go on. When the old

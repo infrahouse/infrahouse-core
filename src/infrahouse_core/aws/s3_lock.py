@@ -35,6 +35,14 @@ followed by a look: if the lock's content is this holder's latest write, the wri
 isn't known keeps its content and its start time until it is. A 404 needs no look: there is no lock, which no lost
 answer explains, so a renewal answered with it has lost the lock at once.
 
+**A copy of the create.** botocore sends a request again when the first try times out, and can get the answer to the
+second while the first is still under way. For a renewal that copy does no harm: it is conditional on a version
+that is gone once either of them landed. A copy of the create is conditional only on there being no lock. Should the
+lock be deleted, it would make it again, with the same content and so the same ETag as the holder's version, and
+the holder's next renewal would go through as if nothing had happened. So when S3's answer to the create says that
+it was sent more than once, the first renewal follows at once: from then on such a copy makes an *earlier* write of
+the holder's, which the next renewal finds and takes for what it is, a lock that was gone in between.
+
 **A call that doesn't end.** botocore's timeouts are for a connection and for each wait for data, not for a call:
 name resolution isn't under them, and a server that answers a byte at a time never trips them. So a renewal runs in
 a thread of its own, and the renewal thread stops waiting for it when its share of the lease is over
@@ -228,22 +236,41 @@ class _Version:
     @property
     def holder_id(self) -> Optional[str]:
         """The random ID its holder wrote into it, or ``None`` when the content doesn't say."""
-        try:
-            holder_id = json.loads(self.content).get("holder")
-        except (ValueError, AttributeError):
-            return None
+        holder_id = self._field("holder")
         return holder_id if isinstance(holder_id, str) else None
 
     @property
     def lease(self) -> float:
         """The lease its holder wrote into it, in seconds, or 0 when the content doesn't say."""
-        try:
-            lease = json.loads(self.content).get("lease")
-        except (ValueError, AttributeError):
-            return 0.0
+        lease = self._field("lease")
         if isinstance(lease, bool) or not isinstance(lease, (int, float)) or not math.isfinite(lease):
             return 0.0
         return float(lease)
+
+    @property
+    def write(self) -> Optional[int]:
+        """Which of its holder's writes it is, counted from 1, or ``None`` when the content doesn't say."""
+        write = self._field("write")
+        return write if isinstance(write, int) and not isinstance(write, bool) else None
+
+    def _field(self, name: str) -> object:
+        """One field of the content, or ``None`` when the content isn't a lock's or doesn't have it."""
+        try:
+            return json.loads(self.content).get(name)
+        except (ValueError, AttributeError):
+            return None
+
+
+@dataclass(frozen=True)
+class _Written:
+    """How a write of the lock ended."""
+
+    #: The write's ETag, when it is the lock's content now. ``None`` when S3 refused it.
+    etag: Optional[str]
+    #: What a look found in the write's place, after S3 refused it with 412. ``None`` for no lock.
+    seen: Optional[_Version] = None
+    #: Whether the SDK sent the request more than once before S3 took it: a copy of it may still be under way.
+    sent_again: bool = False
 
 
 class S3Lock:  # pylint: disable=too-many-instance-attributes
@@ -305,6 +332,8 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         # The renewals that got no answer in time and are still out. Only the renewal thread adds to it, and the
         # release reads it once that thread has ended.
         self._given_up: List[_Call] = []
+        # Whether a copy of the create that took the lock may still be on its way to S3.
+        self._create_was_sent_again = False
 
     def __str__(self) -> str:
         return f"s3://{self._bucket_name}/{self._key}"
@@ -549,7 +578,9 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
 
     def _keep(self) -> None:
         """The renewal thread: write the lock again and again, until it is released or lost."""
-        wait = self._renewal_due_in()
+        # After a create of which a copy may be under way, the first renewal is due at once: see the module's
+        # docstring.
+        wait = 0.0 if self._create_was_sent_again else self._renewal_due_in()
         while not self._stop.wait(wait):
             if self.lost:
                 break
@@ -634,8 +665,8 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         """
         if self._settled:
             self._begin_write()
-        content, last_etag = self._content, self._etag
-        call = _Call(lambda: self._try_renewal(content, last_etag), f"s3-lock-call:{self._key}")
+        content, number, last_etag = self._content, self._writes, self._etag
+        call = _Call(lambda: self._try_renewal(content, number, last_etag), f"s3-lock-call:{self._key}")
         try:
             etag = call.result(self._renewal_budget)
         finally:
@@ -665,24 +696,24 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
             version that holds it (``None`` when it was released between the write and the look).
         """
         self._begin_write()
-        etag, seen = self._write(self._content, IfNoneMatch="*")
-        how = "free"
-        if etag is None and seen is not None and self._expired(seen):
-            expired = seen
+        written = self._write(self._content, IfNoneMatch="*")
+        how, seen = "free", written.seen
+        if written.etag is None and seen is not None and self._expired(seen):
             self._begin_write()
-            etag, seen = self._write(self._content, IfMatch=expired.etag)
+            written = self._write(self._content, IfMatch=seen.etag)
             how = "expired"
-            if etag is not None:
-                seen = expired
+            if written.etag is None:
+                seen = written.seen
         self._settled = True
-        if etag is None:
+        if written.etag is None:
             return None, seen
         with self._state:
-            self._etag = etag
+            self._etag = written.etag
             self._expires = self._sent + self._lease - self._margin
+        self._create_was_sent_again = how == "free" and written.sent_again
         return how, seen
 
-    def _try_renewal(self, content: bytes, last_etag: str) -> Optional[str]:
+    def _try_renewal(self, content: bytes, number: int, last_etag: str) -> Optional[str]:
         """
         One try at a renewal: the write, on the holder's last version. It runs in the try's own thread.
 
@@ -691,20 +722,30 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         holder's lease still runs, also when the block is over and its release is waiting for this call. An answer
         that comes after the lease records nothing: by then another caller may have the lock, and that is no loss.
 
-        A refusal that finds another write of this holder's is none: this call was given up, its write was sent
-        again, and that one or a later one is the lock now.
+        A refusal that finds a *later* write of this holder's is none: this call was given up, its write was sent
+        again, and that one or a later one is the lock now. One that finds an *earlier* write of this holder's is a
+        loss like another holder's lock: the lock was gone, and a copy of an old create, held up until then, made
+        it again. Whoever wanted the lock in between could have it.
 
         :param content: The write's content.
+        :param number: Which of the holder's writes it is.
         :param last_etag: The version it replaces.
         :return: The write's ETag, or ``None`` when S3 refused it.
         """
-        etag, seen = self._write(content, IfMatch=last_etag)
-        if etag is None:
+        written = self._write(content, IfMatch=last_etag)
+        seen = written.seen
+        if written.etag is None:
             if seen is None:
                 self._lose("S3 refused its renewal: the lock is gone", within_lease=True)
             elif seen.holder_id != self._holder:
                 self._lose(f"S3 refused its renewal: it is another holder's now, {seen.holder}", within_lease=True)
-        return etag
+            elif seen.write is None or seen.write < number:
+                self._lose(
+                    "S3 refused its renewal: the lock was gone, and is an earlier write of this holder's again,"
+                    f" {seen.holder}",
+                    within_lease=True,
+                )
+        return written.etag
 
     def _waited_for_next_try(self, deadline: float, conflict: Optional[ClientError]) -> bool:
         """
@@ -720,15 +761,15 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
         sleep(min(_POLL_INTERVAL if conflict is None else _CONFLICT_PAUSE, left))
         return monotonic() <= deadline
 
-    def _write(self, content: bytes, **condition: str) -> Tuple[Optional[str], Optional[_Version]]:
+    def _write(self, content: bytes, **condition: str) -> _Written:
         """
         Send a write under a condition, and find out whether it is the lock's content now. It reads and changes
         nothing of the lock's state, so a call of it that was given up does no harm when it ends.
 
         :param content: The write's content.
         :return: The write's ETag, when S3 took it, or had taken it already: after a 412, a look that finds this
-            content there (a lost answer). Otherwise ``None`` and what is in its place: after a 412, what the look
-            found; after a 404, ``None`` without a look, since S3 has said that there is no lock.
+            content there (a lost answer). Otherwise no ETag, and what is in the write's place: after a 412, what
+            the look found; after a 404, nothing, without a look, since S3 has said that there is no lock.
         """
         try:
             answer = self._client.put_object(
@@ -738,13 +779,14 @@ class S3Lock:  # pylint: disable=too-many-instance-attributes
             code = error.response["Error"]["Code"]
             if code == _NO_SUCH_KEY:
                 # Not a lost answer: had S3 taken this write before, the lock would be there.
-                return None, None
+                return _Written(None)
             if code != _PRECONDITION_FAILED:
                 raise
         else:
-            return answer["ETag"], None
+            # botocore counts its retries in the answer. Without the count, assume there was one.
+            return _Written(answer["ETag"], sent_again=answer["ResponseMetadata"].get("RetryAttempts", 1) > 0)
         seen = self._look()
         if seen is not None and seen.content == content:
             LOG.debug("S3 refused a write of the lock %s that it had taken already", self)
-            return seen.etag, None
-        return None, seen
+            return _Written(seen.etag)
+        return _Written(None, seen)
