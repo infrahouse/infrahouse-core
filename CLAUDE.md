@@ -134,7 +134,10 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   timeouts don't bound a call (name resolution, a server that answers a byte at a time), so each renewal is a `_Call`
   in a thread of its own, and the renewal thread waits for it an eighth of the lease, 10 s at most, then gives it up
   and tries again. A call that was given up can't be interrupted. While the lock is held its write is on a version
-  that a later write replaced, so S3 refuses it, or it is what the next try finds. The release waits for every such
+  that a later write replaced, so S3 refuses it, or it is what the next try finds. The call itself (`_try_renewal`)
+  records the loss when S3 tells it that the lock is gone or another holder's, since nobody may be waiting for it; a
+  refusal that finds another write of this holder's (the same ID in the content) is none, and an answer that comes
+  after the lease records nothing, since another caller may have the lock by then. The release waits for every such
   call (`_Call.finish()`) before its look and delete: after a release that failed, the version would still be there
   and the call would write the lock after the block. So no thread is left and nothing writes the lock after the block,
   whether the release worked or not. Both errors are under `IHS3Exception`. The lock has its own client: timeouts of

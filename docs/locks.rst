@@ -121,7 +121,9 @@ between one and five seconds, but botocore's timeouts are for a connection and f
 call: name resolution isn't under them. So each renewal is a call in a thread of its own, and the renewal thread
 waits for it for an eighth of the lease, ten seconds at most, then gives it up and tries again. A call that was given
 up can't be interrupted. While the lock is held that does no harm: if it reaches S3 after all, it is a write on a
-version that a later write replaced, and S3 refuses it, or it is the write that the next try finds there.
+version that a later write replaced, and S3 refuses it, or it is the write that the next try finds there. What it
+learns still counts: if S3 tells it, while the lease still runs, that the lock is gone or another holder's, the lock
+is lost with that answer, though nobody waits for the call any more.
 
 The release waits for every call that was given up, before it looks at the lock and deletes it. A release can fail,
 and then the lock stays as it is, with the version such a call is conditional on: the call would write the lock again
