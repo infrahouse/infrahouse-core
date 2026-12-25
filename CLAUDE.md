@@ -110,52 +110,58 @@ The library is organized into two main areas under `src/infrahouse_core/`:
   random ID and a counter, with host, PID and lease, as JSON), since an ETag can be the MD5 of the content. A look is
   one `GetObject`: its ETag, its content, and the age from that answer's `Date` minus `Last-Modified` (S3's clock,
   whole seconds). A taker takes over once `age - 1 >= lease`, where the lease is the holder's, from the lock's
-  content, or the taker's own if that is longer. The holder counts on `HostClock` (`CLOCK_BOOTTIME` on Linux,
-  `CLOCK_MONOTONIC_RAW` on macOS: both go on while the host is suspended, `time.monotonic()` doesn't) from before the
-  first attempt of its last successful write was sent, and takes the lock for lost `max(2, 5% of the lease)` seconds
-  before the lease is over, so always before a taker can have it; a renewal answered after that is too late, and once
-  lost the lock stays lost. The next renewal is due a quarter of a lease after the last write was first sent, not
-  after its answer. `lost` makes no call; `check()` raises `IHS3LockLost`; a block that ends normally after the loss
-  raises it at its end, and the block's own exception is never replaced by any error of the release, which is then
-  logged. The clock's last word is at the block's end, before the join: the time the release takes doesn't lose the
-  lock, but a lock that is gone or another holder's at one of the release's looks was lost, if the lease still ran
-  when that very look was answered; after the lease, as when the release had to wait or its delete was slow, it is
-  logged and nothing is deleted. A write refused with 412 is followed by a look: when the content is the holder's
-  latest write, S3 had taken it and the answer was lost, for taking, taking over and renewing. A 404 is final and gets
-  no look, which could be slow or fail: a renewal answered with it has lost the lock at once, and a takeover answered
-  with it starts over. A write whose outcome isn't known is sent again with the same content and start time. A delete
-  that finds no lock, after the look found the holder's, succeeded (404, or 412 for a versioned bucket's delete
-  marker). Only `PreconditionFailed`, `NoSuchKey` and `ConditionalRequestConflict` are answers about the lock:
-  everything else, a 403 above all, is raised as it is, and `IHS3LockTimeout` means only a held lock. A 409 is sent
-  again after 0.25 s: by a caller that waits, while its timeout leaves the time (no try starts after the timeout, also
-  when a sleep returns late, and the last 409 is raised); by the renewal thread; by the release five times. A renewal
-  that fails for any reason but a refusal, whatever the exception, is logged and tried again after 1 s, and none is
-  sent once the lock is lost; when the lease runs out the last error is the cause of `IHS3LockLost`. botocore's
-  timeouts don't bound a call (name resolution, a server that answers a byte at a time), so each renewal is a `_Call`
-  in a thread of its own, and the renewal thread waits for it an eighth of the lease, 10 s at most, then gives it up
-  and tries again. A call that was given up can't be interrupted. While the lock is held its write is on a version
-  that a later write replaced, so S3 refuses it, or it is what the next try finds. The call itself (`_try_renewal`)
-  records the loss when S3 tells it that the lock is gone or another holder's, since nobody may be waiting for it; a
-  refusal that finds a later write of this holder's (the same ID in the content, a higher `write`) is none, and an
-  answer that comes after the lease records nothing, since another caller may have the lock by then. A refusal that
-  finds an earlier write of this holder's is a loss: only a copy of a create that botocore sent twice can bring one
-  back, after the lock was gone, and another caller could have had it in between. A copy of the create has the
-  create's content and ETag, and with a copy of a later write on top of it any of the holder's versions, so the create
-  must never have a copy: it goes through a client of its own with one attempt (`_create_client`), and `_create()`
-  settles a missing answer (a `BotoCoreError`) with a look: the lock is taken only if that very write is the lock, and
-  otherwise the error is raised and the block isn't entered. An answer of S3's to the create is never settled that
-  way: only a 412 is about the lock, and a 5xx is raised as it is, also when S3 took the write. Never send a create
-  through the client that retries. The release waits for every such call (`_Call.finish()`) before its look and
-  delete: after a release that failed, the version would still be there and the call would write the lock after the
-  block. So no thread is left and nothing writes the lock after the block, whether the release worked or not. Both
-  errors are under `IHS3Exception`. The lock has its own two clients: timeouts of lease / 20 within 1 to 5 s, two
-  attempts, or one for the create, with the bucket's `region`, `role_arn` and `session`. `MIN_LEASE` is 15 s; a lease
-  or a timeout that isn't a number is a `ValueError`. Tests: `tests/aws/s3_bucket/fake_s3.py` has `FakeS3` (the
-  conditions, MD5 ETags, its own clock) and `LockClock`, a timeline that runs the real renewal thread and its calls at
-  their timers, one thread at a time; the `clock` fixture puts it in place of `s3_lock`'s `monotonic`, `sleep`,
-  `Event` and `Thread`. `LockClock.suspend()` is a host that sleeps; `FakeS3.skip()` is time the host's clock didn't
-  count. `LockClock` knows its threads by an attribute, not by `threading.get_ident()`: Linux gives a new thread the
-  identifier of one that ended. No test waits in real time, and none calls AWS
+  content, or the taker's own if that is longer. The content is whatever was written to the key, by anything that may
+  write it, and is never trusted (`_Version`): content that can't be read raises nothing and is a lock that doesn't
+  say its holder or its lease, judged by the taker's own; a lease above `MAX_LEASE`, a day, counts as none, so no
+  single write keeps the key for longer; and a message or a log record names a holder by `host`, `pid` and `holder`,
+  each checked (short printable ASCII, a number), or else by the `repr()` of the content's first 100 bytes, never by
+  the content as it is. The holder counts on `HostClock` (`CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC_RAW` on macOS:
+  both go on while the host is suspended, `time.monotonic()` doesn't) from before the first attempt of its last
+  successful write was sent, and takes the lock for lost `max(2, 5% of the lease)` seconds before the lease is over,
+  so always before a taker can have it; a renewal answered after that is too late, and once lost the lock stays lost.
+  The next renewal is due a quarter of a lease after the last write was first sent, not after its answer. `lost` makes
+  no call; `check()` raises `IHS3LockLost`; a block that ends normally after the loss raises it at its end, and the
+  block's own exception is never replaced by any error of the release, which is then logged. The clock's last word is
+  at the block's end, before the join: the time the release takes doesn't lose the lock, but a lock that is gone or
+  another holder's at one of the release's looks was lost, if the lease still ran when that very look was answered;
+  after the lease, as when the release had to wait or its delete was slow, it is logged and nothing is deleted. A
+  write refused with 412 is followed by a look: when the content is the holder's latest write, S3 had taken it and the
+  answer was lost, for taking, taking over and renewing. A 404 is final and gets no look, which could be slow or fail:
+  a renewal answered with it has lost the lock at once, and a takeover answered with it starts over. A write whose
+  outcome isn't known is sent again with the same content and start time. A delete that finds no lock, after the look
+  found the holder's, succeeded (404, or 412 for a versioned bucket's delete marker). Only `PreconditionFailed`,
+  `NoSuchKey` and `ConditionalRequestConflict` are answers about the lock: everything else, a 403 above all, is raised
+  as it is, and `IHS3LockTimeout` means only a held lock. A 409 is sent again after 0.25 s: by a caller that waits,
+  while its timeout leaves the time (no try starts after the timeout, also when a sleep returns late, and the last 409
+  is raised); by the renewal thread; by the release five times. A renewal that fails for any reason but a refusal,
+  whatever the exception, is logged and tried again after 1 s, and none is sent once the lock is lost; when the lease
+  runs out the last error is the cause of `IHS3LockLost`. botocore's timeouts don't bound a call (name resolution, a
+  server that answers a byte at a time), so each renewal is a `_Call` in a thread of its own, and the renewal thread
+  waits for it an eighth of the lease, 10 s at most, then gives it up and tries again. A call that was given up can't
+  be interrupted. While the lock is held its write is on a version that a later write replaced, so S3 refuses it, or
+  it is what the next try finds. The call itself (`_try_renewal`) records the loss when S3 tells it that the lock is
+  gone or another holder's, since nobody may be waiting for it; a refusal that finds a later write of this holder's
+  (the same ID in the content, a higher `write`) is none, and an answer that comes after the lease records nothing,
+  since another caller may have the lock by then. A refusal that finds an earlier write of this holder's is a loss:
+  only a copy of a create that botocore sent twice can bring one back, after the lock was gone, and another caller
+  could have had it in between. A copy of the create has the create's content and ETag, and with a copy of a later
+  write on top of it any of the holder's versions, so the create must never have a copy: it goes through a client of
+  its own with one attempt (`_create_client`), and `_create()` settles a missing answer (a `BotoCoreError`) with a
+  look: the lock is taken only if that very write is the lock, and otherwise the error is raised and the block isn't
+  entered. An answer of S3's to the create is never settled that way: only a 412 is about the lock, and a 5xx is
+  raised as it is, also when S3 took the write. Never send a create through the client that retries. The release waits
+  for every such call (`_Call.finish()`) before its look and delete: after a release that failed, the version would
+  still be there and the call would write the lock after the block. So no thread is left and nothing writes the lock
+  after the block, whether the release worked or not. Both errors are under `IHS3Exception`. The lock has its own two
+  clients: timeouts of lease / 20 within 1 to 5 s, two attempts, or one for the create, with the bucket's `region`,
+  `role_arn` and `session`. `MIN_LEASE` is 15 s and `MAX_LEASE` a day; a lease outside them, or a lease or a timeout
+  that isn't a number, is a `ValueError` (compared, never converted: an integer can be too large for a float). Tests:
+  `tests/aws/s3_bucket/fake_s3.py` has `FakeS3` (the conditions, MD5 ETags, its own clock) and `LockClock`, a timeline
+  that runs the real renewal thread and its calls at their timers, one thread at a time; the `clock` fixture puts it
+  in place of `s3_lock`'s `monotonic`, `sleep`, `Event` and `Thread`. `LockClock.suspend()` is a host that sleeps;
+  `FakeS3.skip()` is time the host's clock didn't count. `LockClock` knows its threads by an attribute, not by
+  `threading.get_ident()`: Linux gives a new thread the identifier of one that ended. No test waits in real time, and
+  none calls AWS
 - `efs_file_system.py` - `EFSFileSystem(file_system_id)`, the ID from a `file-system/fs-...` ARN. `delete()` goes in
   the order EFS requires: access points, then mount targets, then a poll (module-level `monotonic` / `sleep`, patched
   in tests) until no mount target is left, raising `IHEFSMountTargetsTimeout` with the ones still there, then the file

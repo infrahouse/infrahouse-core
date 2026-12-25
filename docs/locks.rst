@@ -40,8 +40,9 @@ The S3 lock
 
 ``key`` is the lock's whole key in the bucket, and the key is the lock's alone: an object there that wasn't written
 for a lease is taken for an expired lock and replaced. ``timeout`` is how long to try; ``0`` tries once and doesn't
-wait, and no try starts after the timeout. ``lease`` is how long the lock outlives a holder that died, at least 15
-seconds (:data:`~infrahouse_core.aws.s3_lock.MIN_LEASE`); a smaller one, or one that isn't a finite number, is a
+wait, and no try starts after the timeout. ``lease`` is how long the lock outlives a holder that died: at least 15
+seconds (:data:`~infrahouse_core.aws.s3_lock.MIN_LEASE`) and at most a day
+(:data:`~infrahouse_core.aws.s3_lock.MAX_LEASE`). A smaller or a larger one, or one that isn't a number, is a
 ``ValueError``. Callers of one lock may use different leases: a caller that finds the lock held judges it by its
 holder's lease, which is in the lock, or by its own if that is longer. The bucket's ``region``, ``role_arn`` and
 ``session`` hold for the lock too.
@@ -158,11 +159,30 @@ Versioned buckets
 In a versioned bucket every renewal leaves a version, and every release a delete marker. Give the locks' prefix a
 lifecycle rule that expires noncurrent versions and removes expired delete markers.
 
+What is at the key
+------------------
+
+Whoever may write the lock's key chooses what the next caller finds there: a holder, a caller with a bug, or
+anything else with ``s3:PutObject`` on the key. So a caller never trusts the content.
+
+* **No content makes a call raise.** Content that can't be read as a lock's is a lock that doesn't say its holder
+  or its lease. It is judged by the caller's own lease and replaced after it, and a holder whose lock was replaced
+  by it has lost the lock at its next renewal.
+* **No single write keeps the lock for longer than a day.** A lease above
+  :data:`~infrahouse_core.aws.s3_lock.MAX_LEASE` counts as none: such a lock is judged by the caller's own lease.
+  One that says a day or less is its writer's for that long, as any holder's is. Something that keeps writing the
+  key keeps the lock: only the lock's callers should have ``s3:PutObject`` on it.
+* **None of the content reaches a log or an error message as it is.** A holder is named by its host, its process ID
+  and its ID when the content has all three as a lock writes them: a short string of printable ASCII each, and a
+  number. Any other content is shown as its ``repr()``, the first 100 bytes of it. So nothing in the object can
+  start a line in a log or send an escape sequence to a terminal.
+
 The log
 -------
 
 At ``INFO``: who took the lock and whether it was free or expired, and that it was released. At ``WARNING``: a
-renewal or a release that failed. At ``ERROR``: the lock was lost, and why.
+renewal or a release that failed. At ``ERROR``: the lock was lost, and why. A record that names another holder
+names it as described above.
 
 The DynamoDB lock
 =================
