@@ -63,6 +63,8 @@ it looks at the lock and deletes it.
 else. So the content is never trusted (:class:`_Version`). Content that can't be read as a lock's doesn't make a
 call raise: it is a lock that doesn't say its holder or its lease, judged by the caller's own lease and replaced
 after it. A lease above :data:`MAX_LEASE` counts as none, so no single write keeps the key for longer than a day.
+And none of the content reaches a log record or an error message as it is: a holder is named by the fields a lock
+writes, each checked, or else by the ``repr()`` of the content's first bytes, which can't start a line of a log.
 """
 
 from __future__ import annotations
@@ -143,6 +145,13 @@ _CREATE_ATTEMPTS = 1
 
 #: A lock is far smaller. No more than this is read of whatever is at the lock's key.
 _MAX_CONTENT = 1024
+#: A holder is named in a log or an error message by its host, its process ID and its ID, when the content has them:
+#: the longest host name and ID that are taken for one, in characters, and the largest process ID.
+_MAX_HOST_NAME = 255
+_MAX_HOLDER_ID = 64
+_MAX_PID = 2**32
+#: Of content that doesn't name its holder that way, this many bytes are shown.
+_MAX_SHOWN = 100
 
 Result = TypeVar("Result")
 
@@ -245,8 +254,24 @@ class _Version:
 
     @property
     def holder(self) -> str:
-        """What the content says about who wrote it, for a log or an error message."""
-        return self.content.decode("utf-8", errors="replace").strip()
+        """
+        Who wrote the version, for a log or an error message. Anybody who can write the key chooses the content, so
+        none of it gets there as it is: the holder is named by the host, the process ID and the ID that a lock
+        writes, when the content has all three and each is what a lock writes. Any other content is shown as its
+        ``repr()``, the first :data:`_MAX_SHOWN` bytes of it. Either way the name is one line of printable ASCII.
+        """
+        host, pid, holder_id = self._field("host"), self._field("pid"), self._field("holder")
+        if (
+            self._is_name(host, _MAX_HOST_NAME)
+            and self._is_name(holder_id, _MAX_HOLDER_ID)
+            and isinstance(pid, int)
+            and not isinstance(pid, bool)
+            and 0 <= pid <= _MAX_PID
+        ):
+            return f"{host}, PID {pid}, holder {holder_id}"
+        if len(self.content) > _MAX_SHOWN:
+            return f"{self.content[:_MAX_SHOWN]!r}..."
+        return repr(self.content)
 
     @property
     def holder_id(self) -> Optional[str]:
@@ -283,6 +308,11 @@ class _Version:
             # Not JSON, which includes bytes that are no text; JSON that is no object; or JSON nested deeper than
             # the interpreter follows it, which before Python 3.12 is a RecursionError and no ValueError.
             return None
+
+    @staticmethod
+    def _is_name(value: object, longest: int) -> bool:
+        """Whether a field of the content is a short string of printable ASCII: nothing that can start a line."""
+        return isinstance(value, str) and 0 < len(value) <= longest and value.isascii() and value.isprintable()
 
 
 @dataclass(frozen=True)

@@ -524,7 +524,7 @@ def test_log_says_who_took_the_lock_how_and_that_it_was_released(clock, s3, buck
         holder_id = json.loads(s3.content(KEY))["holder"]
     assert caplog.messages == [
         f"Took the lock {lock_url} as builder-1, PID 4242, holder {holder_id}:"
-        " it was expired, written 16 s ago by a holder that died",
+        r" it was expired, written 16 s ago by b'a holder that died\n'",
         f"Released the lock {lock_url}",
     ]
     assert all(record.levelno == logging.INFO for record in caplog.records)
